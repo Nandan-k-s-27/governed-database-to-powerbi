@@ -2,11 +2,86 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from .pii_detector import PresidioPIIDetector
+
+_TOKEN_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
+_FLAG_TOKENS = frozenset({"consent", "flag", "verified", "subscribed", "enabled"})
+_SOFTWARE_META_TOKENS = frozenset({"version", "ver", "app", "os", "platform", "build", "sdk", "release"})
+_COUNT_METRIC_TOKENS = frozenset({"count", "cnt", "total", "qty", "quantity", "sum", "avg", "rate", "pct", "ratio"})
+_DIRECT_TEXT_TOKENS = frozenset({"name", "notes", "text", "diagnosis", "prescription"})
+_REF_ID_SUFFIXES = frozenset({"id", "key", "code", "ref", "pk", "fk"})
+_FLAG_STR_VALUES = frozenset({"0", "1", "true", "false", "yes", "no", "y", "n", "t", "f"})
+_COUNT_SKIP_ENTITIES = frozenset(
+    {"HEALTH_DATA", "PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "ADDRESS", "DATE_OF_BIRTH", "IP_ADDRESS"}
+)
+
+
+def _name_tokens(name: str) -> tuple[str, ...]:
+    return tuple(tok.lower() for tok in _TOKEN_RE.findall(name))
+
+
+def _contains_token_seq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bool:
+    n = len(needle)
+    return n > 0 and any(haystack[i : i + n] == needle for i in range(len(haystack) - n + 1))
+
+
+def _non_null_scalars(sample_values: list[Any]) -> list[Any]:
+    return [v for v in _iter_scalar_values(sample_values) if v is not None]
+
+
+def _all_flag_values(values: list[Any]) -> bool:
+    for v in values:
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, int) and v in (0, 1):
+            continue
+        if isinstance(v, str) and v.strip().lower() in _FLAG_STR_VALUES:
+            continue
+        return False
+    return True
+
+
+def _all_numeric_values(values: list[Any]) -> bool:
+    return all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values)
+
+
+def _is_benign_qualified_match(
+    tokens: tuple[str, ...],
+    entity: str,
+    non_null_values: list[Any],
+) -> bool:
+    token_set = set(tokens)
+    has_flag_name = (
+        _contains_token_seq(tokens, ("opt", "in"))
+        or _contains_token_seq(tokens, ("opt", "out"))
+        or bool(token_set & _FLAG_TOKENS)
+        or (bool(tokens) and tokens[0] in ("is", "has", "can"))
+    )
+    if has_flag_name and _all_flag_values(non_null_values):
+        return True
+
+    if entity == "PHONE_NUMBER" and (token_set & _SOFTWARE_META_TOKENS):
+        if all(sum(c.isdigit() for c in str(v)) < 7 for v in non_null_values):
+            return True
+
+    if entity in _COUNT_SKIP_ENTITIES and (token_set & _COUNT_METRIC_TOKENS) and not (token_set & _DIRECT_TEXT_TOKENS):
+        if _all_numeric_values(non_null_values):
+            return True
+
+    if entity == "ADDRESS" and tokens and tokens[-1] in _REF_ID_SUFFIXES and "ip" not in token_set:
+        if all(
+            (isinstance(v, (int, float)) and not isinstance(v, bool))
+            or (isinstance(v, str) and " " not in v.strip() and len(v.strip()) <= 36)
+            for v in non_null_values
+        ):
+            return True
+
+    return False
 
 Classification = Literal[
     "PUBLIC",
@@ -88,15 +163,20 @@ class DataClassifier:
         is_key: bool = False,
     ) -> ColumnClassification:
         lower_name = column_name.lower()
+        name_toks = _name_tokens(column_name)
+        non_null_vals = _non_null_scalars(sample_values)
         cls: Classification = "INTERNAL"
         sens: SensitivityLevel = "LOW"
         action: PolicyAction = "ALLOW"
         entities: set[str] = set()
         reasons: list[str] = []
 
-        # Avoid misclassifying surrogate/numeric foreign keys named e.g. 'customer_id'
+        # Match whole delimiter/camelCase token sequences with qualifier + value checks;
+        # content-based Presidio scanning below always runs as a safety net.
         for tokens, r_cls, r_sens, r_act, ent in _NAME_RULES:
-            if any(tok in lower_name for tok in tokens):
+            if any(_contains_token_seq(name_toks, _name_tokens(tok)) for tok in tokens):
+                if _is_benign_qualified_match(name_toks, ent, non_null_vals):
+                    continue
                 if CLASSIFICATION_RANK[r_cls] > CLASSIFICATION_RANK[cls]:
                     cls, sens, action = r_cls, r_sens, r_act
                 entities.add(ent)

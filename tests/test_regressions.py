@@ -1593,3 +1593,57 @@ def test_bug16_sensitivity_upgrade_stays_suspended_until_explicit_audited_approv
         assert "123-45-6789" not in str(proc_df.to_dicts())
     finally:
         conn.close()
+
+
+# --- Bug 17: Substring name rules misclassify 6 benign columns ---
+
+
+def test_bug17_token_and_value_classification_avoids_false_positives_and_keeps_real_pii() -> None:
+    from src.governance import DataClassifier
+
+    clf = DataClassifier()
+
+    # 6 benign columns that substring rules previously misclassified (patient_count was dropped as PHI!)
+    benign_cases = [
+        ("mobile_app_version", ["1.2.3", "2.0.1"]),
+        ("sewage_fee", [15.5, 22.0]),
+        ("adobe_id", [101, 102]),
+        ("email_opt_in", [True, False]),
+        ("shipping_address_id", [10, 20]),
+        ("patient_count", [5, 12]),
+    ]
+    for col, vals in benign_cases:
+        cc = clf.classify_column(col, vals)
+        assert cc.classification == "INTERNAL", f"{col} misclassified as {cc.classification} ({cc.reasons})"
+        assert cc.policy_action == "ALLOW", f"{col} got action {cc.policy_action} ({cc.reasons})"
+
+    # If a benign-named column actually contains real PII values, Presidio MUST still catch it!
+    sneaky_email = clf.classify_column("email_opt_in", ["alice@example.com"])
+    assert sneaky_email.classification == "PII"
+    assert sneaky_email.policy_action == "TOKENIZE"
+
+    sneaky_ssn = clf.classify_column("patient_count", ["123-45-6789"])
+    assert sneaky_ssn.classification == "RESTRICTED"
+
+    # Real PII/PHI/PCI/credential columns must stay detected with no regression
+    real_cases = [
+        ("customer_email", ["a@b.com"], "PII", "TOKENIZE"),
+        ("email_address", ["a@b.com"], "PII", "TOKENIZE"),
+        ("user_phone", ["9876543210"], "PII", "MASK"),
+        ("mobile_number", ["9876543210"], "PII", "MASK"),
+        ("home_address", ["123 Main St"], "PII", "MASK"),
+        ("fullName", ["Asha Rao"], "PII", "TOKENIZE"),
+        ("dateOfBirth", ["1990-05-01"], "PII", "MASK"),
+        ("patient_name", ["Jane Doe"], "PHI", "DROP"),
+        ("patient_id", [42], "PHI", "DROP"),
+        ("health_notes", ["ok"], "PHI", "DROP"),
+        ("annual_salary", [50000.0], "CONFIDENTIAL", "MASK"),
+        ("tax_id", ["AB12345"], "RESTRICTED", "TOKENIZE"),
+        ("national_id", ["99887766"], "RESTRICTED", "TOKENIZE"),
+        ("cc_cvv", ["123"], "PCI", "DROP"),
+        ("app_pwd", ["secret"], "RESTRICTED", "DROP"),
+    ]
+    for col, vals, exp_cls, exp_act in real_cases:
+        cc = clf.classify_column(col, vals)
+        assert cc.classification == exp_cls, f"{col}: expected {exp_cls}, got {cc.classification}"
+        assert cc.policy_action == exp_act, f"{col}: expected {exp_act}, got {cc.policy_action}"
