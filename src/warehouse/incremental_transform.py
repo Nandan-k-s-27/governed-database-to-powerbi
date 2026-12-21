@@ -222,9 +222,13 @@ class IncrementalWarehouseTransformer:
 
         snap = self.publisher.publish_version(
             updated_tables,
-            scd2_changes=scd2_total,
+            scd2_changes=scd2_total if ri_valid else 0,
             ri_valid=ri_valid,
-            notes="full_rebuild" if is_full else f"incremental:{sorted(source_deltas.keys())}",
+            notes=(
+                "; ".join(ri_violations)
+                if not ri_valid
+                else ("full_rebuild" if is_full else f"incremental:{sorted(source_deltas.keys())}")
+            ),
             force_full_rebuild=is_full,
         )
         return IncrementalTransformResult(

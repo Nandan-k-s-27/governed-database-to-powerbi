@@ -1401,3 +1401,102 @@ def test_bug14_dimension_handles_source_deletes_and_pk_change_closes_old_version
     )
     assert st_ph.deletes == 0
     assert df_ph.filter(pl.col("customer_id") == 999).height == 0
+
+
+# --- Bug 15: RI violations are recorded but snapshot is still published ---
+
+
+def test_bug15_ri_violation_blocks_pointer_swap_and_records_rejected_version(tmp_path: Path) -> None:
+    from src.config.control_plane import ControlPlaneDB
+    from src.modeling import DimensionSpec, FactSpec, RelationshipSpec, StarSchemaSpec
+    from src.monitoring import MetricsCollector
+    from src.warehouse import IncrementalWarehouseTransformer
+
+    paths = PlatformSettings(storage_root=tmp_path / "storage").tenant_paths("t_b15")
+    cp = ControlPlaneDB.for_tenant(paths)
+    wh = IncrementalWarehouseTransformer(paths, cp)
+    spec = StarSchemaSpec(
+        tenant_id="t_b15",
+        dimensions=[
+            DimensionSpec(
+                name="DimCustomer",
+                source_table="customers",
+                surrogate_key="customer_sk",
+                natural_keys=["customer_id"],
+                attributes=["city"],
+                scd_type=1,
+            ),
+        ],
+        facts=[
+            FactSpec(
+                name="FactSale",
+                source_table="sales",
+                grain_description="per sale_id",
+                natural_keys=["sale_id"],
+                foreign_keys={"customer_id": "DimCustomer"},
+                numeric_columns=["amount"],
+            )
+        ],
+        relationships=[
+            RelationshipSpec(
+                from_table="FactSale",
+                from_column="customer_sk",
+                to_table="DimCustomer",
+                to_column="customer_sk",
+            )
+        ],
+    )
+
+    # Initial valid snapshot v1
+    r1 = wh.apply_source_deltas(
+        spec,
+        {
+            "customers": [{"customer_id": 1, "city": "BLR"}],
+            "sales": [{"sale_id": 100, "customer_id": 1, "amount": 50.0}],
+        },
+        full_rebuild=True,
+    )
+    assert r1.ri_valid is True
+    assert r1.snapshot.version == 1
+
+    # Introduce a bad relationship referencing a nonexistent column -> RI MUST fail and block pointer swap!
+    bad_spec = spec.model_copy(deep=True)
+    bad_spec.relationships.append(
+        RelationshipSpec(
+            from_table="FactSale",
+            from_column="missing_sk",
+            to_table="DimCustomer",
+            to_column="customer_sk",
+        )
+    )
+    with pytest.raises(RuntimeError, match="RI|integrity|Missing key"):
+        wh.apply_source_deltas(
+            bad_spec,
+            {"sales": [{"sale_id": 101, "customer_id": 1, "amount": 25.0}]},
+        )
+
+    # _current.json MUST remain pinned at v1!
+    ptr = wh.publisher.current_pointer()
+    assert ptr is not None and ptr.version == 1
+    assert wh.publisher.load_current_table("FactSale")["sale_id"].to_list() == [100]
+
+    # warehouse_versions records REJECTED_RI with ri_valid=0, scd2_changes=0
+    with cp.read() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT version, status, ri_valid, scd2_changes FROM warehouse_versions ORDER BY version").fetchall()]
+    assert rows == [
+        {"version": 1, "status": "PUBLISHED", "ri_valid": 1, "scd2_changes": 0},
+        {"version": 2, "status": "REJECTED_RI", "ri_valid": 0, "scd2_changes": 0},
+    ]
+
+    # MetricsCollector keeps published_version=1 while surfacing referential_integrity_valid=False
+    m = MetricsCollector(paths, cp).collect_all()
+    assert m["warehouse"]["published_version"] == 1
+    assert m["warehouse"]["referential_integrity_valid"] is False
+
+    # Subsequent valid publish must succeed without PRIMARY KEY conflict on version 2!
+    r3 = wh.apply_source_deltas(
+        spec,
+        {"sales": [{"sale_id": 101, "customer_id": 1, "amount": 25.0}]},
+    )
+    assert r3.snapshot.version == 3
+    assert wh.publisher.current_pointer().version == 3

@@ -129,10 +129,13 @@ class MetricsCollector:
             ).fetchone()[0]
 
             wh_latest = conn.execute(
-                "SELECT * FROM warehouse_versions ORDER BY version DESC LIMIT 1"
+                "SELECT * FROM warehouse_versions WHERE status = 'PUBLISHED' ORDER BY version DESC LIMIT 1"
+            ).fetchone()
+            wh_attempt = conn.execute(
+                "SELECT ri_valid FROM warehouse_versions ORDER BY version DESC LIMIT 1"
             ).fetchone()
             scd2_total = conn.execute(
-                "SELECT COALESCE(SUM(scd2_changes), 0) FROM warehouse_versions"
+                "SELECT COALESCE(SUM(scd2_changes), 0) FROM warehouse_versions WHERE status = 'PUBLISHED'"
             ).fetchone()[0]
             cmp_runs = conn.execute("SELECT COUNT(*) FROM storage_compaction_runs").fetchone()[0]
             pbi_latest = conn.execute(
@@ -205,7 +208,7 @@ class MetricsCollector:
                 "fact_count": len(fact_tables),
                 "dimension_count": len(dim_tables),
                 "scd2_changes": int(scd2_total),
-                "referential_integrity_valid": bool(wh_latest["ri_valid"]) if wh_latest else True,
+                "referential_integrity_valid": bool(wh_attempt["ri_valid"]) if wh_attempt else True,
             },
             "powerbi": {
                 "model_generation_status": pbi_latest["status"] if pbi_latest else "NOT_GENERATED",

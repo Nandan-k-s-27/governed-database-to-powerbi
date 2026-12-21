@@ -17,6 +17,10 @@ from src.storage.parquet_reader import ParquetReader
 from src.storage.parquet_writer import ParquetWriter
 
 
+class ReferentialIntegrityError(RuntimeError):
+    """Raised when warehouse referential integrity checks fail and publication is blocked."""
+
+
 class PublishedWarehouseSnapshot(BaseModel):
     version: int
     tenant_id: str
@@ -52,7 +56,14 @@ class WarehouseSnapshotPublisher:
 
     def next_version(self) -> int:
         cur = self.current_pointer()
-        return (cur.version + 1) if cur else 1
+        ptr_next = (cur.version + 1) if cur else 1
+        with self.cp.read() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver FROM warehouse_versions WHERE tenant_id = ?",
+                (self.paths.tenant_id,),
+            ).fetchone()
+        db_next = (int(row["max_ver"]) + 1) if row else 1
+        return max(ptr_next, db_next)
 
     def load_current_table(self, table_name: str) -> pl.DataFrame:
         cur = self.current_pointer()
@@ -75,6 +86,24 @@ class WarehouseSnapshotPublisher:
         """Write only updated tables to new v<N> dirs; reuse unchanged table pointers!"""
         prev = None if force_full_rebuild else self.current_pointer()
         version = self.next_version()
+
+        if not ri_valid:
+            published_at = utc_now_iso()
+            rej_checksum = hashlib.sha256(f"REJECTED_RI:{version}:{notes}".encode("utf-8")).hexdigest()
+            with self.cp.transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO warehouse_versions (
+                        version, tenant_id, status, tables_json, scd2_changes,
+                        ri_valid, checksum, notes, published_at
+                    ) VALUES (?, ?, 'REJECTED_RI', '{}', 0, 0, ?, ?, ?)
+                    """,
+                    (version, self.paths.tenant_id, rej_checksum, notes, published_at),
+                )
+            raise ReferentialIntegrityError(
+                f"Referential integrity failed for warehouse snapshot v{version}; "
+                f"pointer swap blocked: {notes or 'RI violation'}"
+            )
 
         table_paths: dict[str, str] = dict(prev.tables) if prev else {}
         row_counts: dict[str, int] = dict(prev.row_counts) if prev else {}
