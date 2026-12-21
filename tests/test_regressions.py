@@ -1946,3 +1946,82 @@ def test_bug21_sqlserver_event_id_independent_of_batch_position() -> None:
     ct_rows = [ct_r2]
     ct_later = ss._extract_change_tracking(ct_tbl, "4", batch_size=10)
     assert ct_full.events[1].event_id == ct_later.events[0].event_id
+
+
+# --- Bug 22: SQL Server CDC inclusive lower bound & TOP splitting tx / UPDATE pairs ---
+
+
+def test_bug22_sqlserver_cdc_pages_on_lsn_seqval_and_keeps_update_pairs() -> None:
+    from src.cdc.sqlserver_cdc import SQLServerCDCConnector, lsn_to_hex
+    from src.connectors import SQLServerConnector
+    from src.connectors.base_connector import CDCCapability, DiscoveredColumn, DiscoveredTable
+
+    ss_db = SQLServerConnector(
+        ConnectionConfig(connection_id="ss22", tenant_id="t_b22", name="ss", dialect="sqlserver", database_name="db")
+    )
+    ss = SQLServerCDCConnector(ss_db)
+    tbl = DiscoveredTable(
+        database_name="db", schema_name="dbo", table_name="orders",
+        columns=[
+            DiscoveredColumn(name="id", ordinal_position=0, data_type="INT", is_primary_key=True),
+            DiscoveredColumn(name="amt", ordinal_position=1, data_type="REAL"),
+        ],
+        primary_keys=["id"],
+        cdc_capability=CDCCapability(mechanism="sqlserver_cdc", is_native_log_cdc=True, enabled=True, details={"capture_instance": "dbo_orders"}),
+    )
+
+    # All 4 rows share the SAME __$start_lsn (0002), with an UPDATE pair (3+4) split right at batch_size=2!
+    lsn1 = bytes.fromhex("00000000000000000001")
+    lsn2 = bytes.fromhex("00000000000000000002")
+    all_rows = [
+        {"__$operation": 2, "__$start_lsn": lsn2, "__$seqval": bytes.fromhex("00000000000000000001"), "id": 1, "amt": 10.0},
+        {"__$operation": 3, "__$start_lsn": lsn2, "__$seqval": bytes.fromhex("00000000000000000002"), "id": 1, "amt": 10.0},
+        {"__$operation": 4, "__$start_lsn": lsn2, "__$seqval": bytes.fromhex("00000000000000000002"), "id": 1, "amt": 25.0},
+        {"__$operation": 2, "__$start_lsn": lsn2, "__$seqval": bytes.fromhex("00000000000000000003"), "id": 2, "amt": 50.0},
+    ]
+
+    def _fake_sql(sql, params=None):
+        import re
+        if "fn_cdc_get_max_lsn" in sql:
+            return [{"max_lsn": lsn2}]
+        if "fn_cdc_get_min_lsn" in sql:
+            return [{"min_lsn": lsn1}]
+        top_m = re.search(r"TOP\s*\((\d+)\)", sql)
+        lim = int(top_m.group(1)) if top_m else len(all_rows)
+        # Apply WHERE filter on (__$start_lsn, __$seqval)
+        gt_lsn_seq = re.search(r"__\$start_lsn\s*>\s*0x([0-9a-f]+)\s+OR\s*\(__\$start_lsn\s*=\s*0x([0-9a-f]+)\s+AND\s+__\$seqval\s*>\s*0x([0-9a-f]+)\)", sql, flags=re.I)
+        gt_lsn = re.search(r"WHERE\s+__\$start_lsn\s*>\s*0x([0-9a-f]+)", sql, flags=re.I)
+        pair_q = re.search(r"__\$start_lsn\s*=\s*0x([0-9a-f]+)\s+AND\s+__\$seqval\s*=\s*0x([0-9a-f]+)\s+AND\s+__\$operation\s*=\s*4", sql, flags=re.I)
+        if pair_q:
+            l_i, s_i = int(pair_q.group(1), 16), int(pair_q.group(2), 16)
+            return [r for r in all_rows if int(lsn_to_hex(r["__$start_lsn"]), 16) == l_i and int(lsn_to_hex(r["__$seqval"]), 16) == s_i and r["__$operation"] == 4]
+        filtered = all_rows
+        if gt_lsn_seq:
+            l_i, s_i = int(gt_lsn_seq.group(1), 16), int(gt_lsn_seq.group(3), 16)
+            filtered = [r for r in all_rows if (int(lsn_to_hex(r["__$start_lsn"]), 16), int(lsn_to_hex(r["__$seqval"]), 16)) > (l_i, s_i)]
+        elif gt_lsn:
+            l_i = int(gt_lsn.group(1), 16)
+            filtered = [r for r in all_rows if int(lsn_to_hex(r["__$start_lsn"]), 16) > l_i]
+        return filtered[:lim]
+
+    ss_db.execute_read_only = _fake_sql  # type: ignore[method-assign]
+
+    # Page 1 starts from legacy plain hex LSN1, batch_size=2 cuts right between op=3 and op=4!
+    b1 = ss.extract_changes(tbl, lsn_to_hex(lsn1), batch_size=2)
+    assert [(e.operation, e.primary_key["id"]) for e in b1.events] == [("INSERT", 1), ("UPDATE", 1)]
+    assert b1.events[1].before_image == {"id": 1, "amt": 10.0}
+    assert b1.events[1].after_image == {"id": 1, "amt": 25.0}
+    assert b1.has_more is True
+    assert ":" in b1.end_position  # composite lsn:seqval cursor
+
+    # Page 2 resumes mid-LSN2 (even though to_lsn == lsn2!) and finishes without looping
+    assert ss.check_log_retention(tbl, b1.end_position) is True
+    b2 = ss.extract_changes(tbl, b1.end_position, batch_size=2)
+    assert [(e.operation, e.primary_key["id"]) for e in b2.events] == [("INSERT", 2)]
+    assert b2.has_more is False
+    assert b2.end_position == lsn_to_hex(lsn2)
+
+    # Next poll returns empty (no infinite loop!)
+    b3 = ss.extract_changes(tbl, b2.end_position, batch_size=2)
+    assert b3.events == []
+    assert b3.has_more is False

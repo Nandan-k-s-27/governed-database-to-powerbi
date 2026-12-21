@@ -30,9 +30,18 @@ def lsn_to_hex(lsn: bytes | str) -> str:
 
 def hex_to_lsn_literal(hex_str: str) -> str:
     cleaned = hex_str.strip().lower().removeprefix("0x")
-    if not all(c in "0123456789abcdef" for c in cleaned):
+    if not cleaned or not all(c in "0123456789abcdef" for c in cleaned):
         raise ValueError(f"Invalid SQL Server LSN hex: {hex_str!r}")
     return f"0x{cleaned}"
+
+
+def _parse_cdc_cursor(position: str) -> tuple[str, str | None]:
+    """Parse SQL Server CDC cursor 'lsn' or composite 'lsn:seqval'."""
+    raw = position.strip()
+    if ":" in raw:
+        lsn_part, seq_part = raw.split(":", 1)
+        return (lsn_to_hex(lsn_part.strip()), lsn_to_hex(seq_part.strip()))
+    return (lsn_to_hex(raw), None)
 
 
 class SQLServerCDCConnector(BaseCDCConnector):
@@ -45,8 +54,14 @@ class SQLServerCDCConnector(BaseCDCConnector):
         self.connector_id = connector_id or f"sqlserver_cdc::{db_connector.config.connection_id}"
 
     def position_sort_key(self, position: str) -> tuple:
-        cleaned = position.strip().lower().removeprefix("0x")
-        return (0, int(cleaned, 16)) if cleaned else (0, 0)
+        raw = position.strip()
+        if ":" in raw:
+            lsn_part, seq_part = raw.split(":", 1)
+            lsn_clean = lsn_part.strip().lower().removeprefix("0x")
+            seq_clean = seq_part.strip().lower().removeprefix("0x")
+            return (0, int(lsn_clean, 16) if lsn_clean else 0, int(seq_clean, 16) if seq_clean else -1)
+        cleaned = raw.lower().removeprefix("0x")
+        return (0, int(cleaned, 16) if cleaned else 0, -1)
 
     def capture_current_position(self) -> str:
         rows = self.db.execute_read_only("SELECT sys.fn_cdc_get_max_lsn() AS max_lsn")
@@ -75,7 +90,8 @@ class SQLServerCDCConnector(BaseCDCConnector):
         if not rows or rows[0].get("min_lsn") is None:
             return False
         min_lsn = lsn_to_hex(rows[0]["min_lsn"])
-        return self.position_sort_key(last_position) >= self.position_sort_key(min_lsn)
+        last_lsn, _ = _parse_cdc_cursor(last_position)
+        return self.position_sort_key(last_lsn) >= self.position_sort_key(min_lsn)
 
     def extract_changes(
         self,
@@ -98,28 +114,64 @@ class SQLServerCDCConnector(BaseCDCConnector):
         to_lsn = self.capture_current_position()
         if not from_position:
             return CDCBatchFetch(events=[], start_position=to_lsn, end_position=to_lsn)
-        if self.position_sort_key(to_lsn) <= self.position_sort_key(from_position):
+        from_lsn, from_seqval = _parse_cdc_cursor(from_position)
+        to_key = self.position_sort_key(to_lsn)
+        from_lsn_key = self.position_sort_key(from_lsn)
+        if from_seqval is None and to_key <= from_lsn_key:
+            return CDCBatchFetch(events=[], start_position=from_position, end_position=from_position)
+        if from_seqval is not None and to_key < from_lsn_key:
             return CDCBatchFetch(events=[], start_position=from_position, end_position=from_position)
 
-        from_hex = hex_to_lsn_literal(from_position)
+        from_hex = hex_to_lsn_literal(from_lsn)
         to_hex = hex_to_lsn_literal(to_lsn)
         safe_ci = capture_instance.replace("]", "]]")
+        if from_seqval is not None:
+            seq_hex = hex_to_lsn_literal(from_seqval)
+            where_sql = f"WHERE __$start_lsn > {from_hex} OR (__$start_lsn = {from_hex} AND __$seqval > {seq_hex})"
+        else:
+            where_sql = f"WHERE __$start_lsn > {from_hex}"
+
         rows = self.db.execute_read_only(
             f"""
             SELECT TOP ({int(batch_size)}) *
             FROM cdc.fn_cdc_get_all_changes_{safe_ci}({from_hex}, {to_hex}, 'all update old')
+            {where_sql}
             ORDER BY __$start_lsn ASC, __$seqval ASC, __$operation ASC
             """
         )
+        raw_full = len(rows) >= batch_size
+
+        # Never split an UPDATE_BEFORE (3) + UPDATE_AFTER (4) pair across batch boundaries.
+        if rows and int(rows[-1]["__$operation"]) == 3:
+            last_lsn_hex = hex_to_lsn_literal(lsn_to_hex(rows[-1]["__$start_lsn"]))
+            last_seq_hex = hex_to_lsn_literal(lsn_to_hex(rows[-1]["__$seqval"]))
+            after_rows = self.db.execute_read_only(
+                f"""
+                SELECT *
+                FROM cdc.fn_cdc_get_all_changes_{safe_ci}({last_lsn_hex}, {last_lsn_hex}, 'all update old')
+                WHERE __$start_lsn = {last_lsn_hex} AND __$seqval = {last_seq_hex} AND __$operation = 4
+                """
+            )
+            if not after_rows:
+                raise RuntimeError(
+                    f"Missing UPDATE_AFTER row for SQL Server CDC pair "
+                    f"lsn={last_lsn_hex}, seqval={last_seq_hex} on '{table.table_name}'."
+                )
+            rows = list(rows) + list(after_rows)
 
         # Pair UPDATE_BEFORE (3) + UPDATE_AFTER (4) sharing __$seqval into single UPDATE event
         events = self._convert_cdc_rows(table, rows)
-        end_pos = events[-1].source_position if events else to_lsn
+        if raw_full and rows:
+            last_lsn = lsn_to_hex(rows[-1]["__$start_lsn"])
+            last_seqval = lsn_to_hex(rows[-1]["__$seqval"])
+            end_pos = f"{last_lsn}:{last_seqval}"
+        else:
+            end_pos = to_lsn
         return CDCBatchFetch(
             events=events,
             start_position=from_position,
             end_position=end_pos,
-            has_more=(len(rows) >= batch_size),
+            has_more=raw_full,
         )
 
     def _convert_cdc_rows(self, table: DiscoveredTable, rows: list[dict[str, Any]]) -> list[CDCEvent]:
@@ -150,6 +202,7 @@ class SQLServerCDCConnector(BaseCDCConnector):
             else:
                 before, after, op = payload, None, "DELETE"
 
+            event_pos = f"{lsn}:{seqval}"
             events.append(
                 CDCEvent(
                     event_id=make_event_id(
@@ -172,10 +225,16 @@ class SQLServerCDCConnector(BaseCDCConnector):
                     before_image=before,
                     after_image=after,
                     source_tx_id=seqval,
-                    source_position=lsn,
+                    source_position=event_pos,
                     event_timestamp=utc_now_iso(),
                     sequence_number=0,
                 )
+            )
+        if pending_before:
+            unmatched = sorted(pending_before.keys())
+            raise ValueError(
+                f"Unpaired SQL Server CDC UPDATE_BEFORE row(s) without UPDATE_AFTER on "
+                f"'{table.table_name}': {unmatched}"
             )
         return expand_pk_change_events(events, table.primary_keys)
 
