@@ -993,3 +993,84 @@ def test_bug9_full_rebuild_preserves_existing_scd2_dimension_history(tmp_path: P
             pipe.warehouse.apply_source_deltas(bad_spec, {"customers": [{"customer_id": 1, "city": "Hyderabad"}]}, full_rebuild=True)
     finally:
         conn.close()
+
+
+# --- Bug 10: Keyless table aborts entire CDC sync instead of isolating per-table failure ---
+
+
+def test_bug10_keyless_table_is_isolated_and_reported_without_aborting_other_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_db = tmp_path / "keyless_iso.db"
+    c = sqlite3.connect(str(src_db))
+    c.executescript(
+        """
+        CREATE TABLE a_keyless_logs (msg TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, order_date TEXT NOT NULL, total_amount REAL NOT NULL);
+        CREATE TABLE z_flaky (id INTEGER PRIMARY KEY, note TEXT NOT NULL);
+        INSERT INTO a_keyless_logs VALUES ('init', '2026-01-01');
+        INSERT INTO orders VALUES (1, '2026-01-01', 100.0);
+        INSERT INTO z_flaky VALUES (1, 'ok');
+        """
+    )
+    c.commit()
+    c.close()
+    install_sqlite_cdc_triggers(src_db, "a_keyless_logs", [], ["msg", "created_at"])
+    install_sqlite_cdc_triggers(src_db, "orders", ["order_id"], ["order_id", "order_date", "total_amount"])
+    install_sqlite_cdc_triggers(src_db, "z_flaky", ["id"], ["id", "note"])
+
+    settings = PlatformSettings(storage_root=tmp_path / "storage")
+    pipe = TenantPipeline("t_b10", settings=settings)
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="b10",
+            tenant_id="t_b10",
+            name="B10",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        pipe.run_initial_load(conn, cdc_connector=cdc)
+        pipe.design_and_build_warehouse(full_rebuild=True, project_name="B10BI")
+
+        w = sqlite3.connect(str(src_db))
+        w.execute("INSERT INTO a_keyless_logs VALUES ('new_log', '2026-02-01')")
+        w.execute("INSERT INTO orders VALUES (2, '2026-02-01', 250.0)")
+        w.execute("INSERT INTO z_flaky VALUES (2, 'boom')")
+        w.commit()
+        w.close()
+
+        orig_extract = cdc.extract_changes
+
+        def _extract_with_flaky(tbl, from_pos, batch_size=5000):
+            if tbl.table_name == "z_flaky":
+                raise RuntimeError("transient read error on z_flaky")
+            return orig_extract(tbl, from_pos, batch_size=batch_size)
+
+        monkeypatch.setattr(cdc, "extract_changes", _extract_with_flaky)
+
+        sync = pipe.run_cdc_sync(conn, cdc)
+        # Keyless and flaky tables are isolated and reported; healthy 'orders' still syncs!
+        assert "a_keyless_logs" in sync["failed_tables"]
+        assert "primary_keys" in sync["failed_tables"]["a_keyless_logs"]
+        assert "z_flaky" in sync["failed_tables"]
+        assert "transient read error" in sync["failed_tables"]["z_flaky"]
+        assert sync["events"]["inserts"] == 1
+
+        orders_df = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("orders"))
+        assert sorted(orders_df["order_id"].to_list()) == [1, 2]
+        assert pipe.publisher.load_current_table("FactOrder").height == 2
+
+        # Checkpoints for failed tables MUST NOT advance
+        assert pipe.checkpoints.get(cdc.connector_id, "b10::main.a_keyless_logs").last_committed_position == "0"
+        assert pipe.checkpoints.get(cdc.connector_id, "b10::main.z_flaky").last_committed_position == "0"
+        assert pipe.checkpoints.get(cdc.connector_id, "b10::main.orders").last_committed_position == "2"
+
+        # Audit log records the per-table failures
+        recent_actions = [a["action"] for a in pipe.audit.recent(limit=20)]
+        assert "table_sync_failed" in recent_actions
+    finally:
+        conn.close()

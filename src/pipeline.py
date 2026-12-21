@@ -230,125 +230,147 @@ class TenantPipeline:
         pending_batches: list[tuple[DiscoveredTable, Any, str | None, list[Any]]] = []
         suspended_tables: list[str] = []
         resnapshot_tables: list[str] = []
+        failed_tables: dict[str, str] = {}
         event_counts = {"received": 0, "unique": 0, "duplicates": 0, "inserts": 0, "updates": 0, "deletes": 0}
         wh_res: IncrementalTransformResult | None = None
 
         try:
             for tbl in discovered:
                 table_id = f"{connector.config.connection_id}::{tbl.table_id}"
+                if not tbl.primary_keys:
+                    msg = f"Keyless table '{tbl.table_name}' requires primary_keys for CDC merge (use full refresh)."
+                    failed_tables[tbl.table_name] = f"ValueError: {msg}"
+                    self.audit.log(
+                        actor="pipeline_cdc", role="DATA_ENGINEER", layer="cdc",
+                        action="table_sync_failed", resource=table_id, status="FAILED",
+                        details={"error_type": "ValueError", "error": msg},
+                    )
+                    continue
+
                 cp_before = self.checkpoints.get(cdc_connector.connector_id, table_id)
                 cur_pos = cp_before.last_committed_position if cp_before else None
                 tbl_pending_start = len(pending_batches)
+                tbl_counts_snapshot = dict(event_counts)
                 seen_event_ids: set[str] = set()
                 max_loops = 100
-                for _ in range(max_loops):
-                    batch_prev_pos = cur_pos
-                    res = proc.poll_and_land(
-                        tbl,
-                        connector.config.connection_id,
-                        batch_size=batch_size,
-                        commit_checkpoint=False,
-                        override_from_position=cur_pos,
-                    )
-                    if res.resnapshot_required:
-                        # Discard uncommitted batches for this table so checkpoint/status stay RESNAPSHOT_REQUIRED.
-                        for _, pf_res, _, _ in pending_batches[tbl_pending_start:]:
-                            self.batches.fail_batch(
-                                pf_res.batch_id,
-                                f"Aborted: source log expired for '{tbl.table_name}'",
-                                status="FAILED",
+                try:
+                    for _ in range(max_loops):
+                        batch_prev_pos = cur_pos
+                        res = proc.poll_and_land(
+                            tbl,
+                            connector.config.connection_id,
+                            batch_size=batch_size,
+                            commit_checkpoint=False,
+                            override_from_position=cur_pos,
+                        )
+                        if res.resnapshot_required:
+                            # Discard uncommitted batches for this table so checkpoint/status stay RESNAPSHOT_REQUIRED.
+                            for _, pf_res, _, _ in pending_batches[tbl_pending_start:]:
+                                self.batches.fail_batch(
+                                    pf_res.batch_id,
+                                    f"Aborted: source log expired for '{tbl.table_name}'",
+                                    status="FAILED",
+                                )
+                            del pending_batches[tbl_pending_start:]
+                            deltas_for_wh.pop(tbl.table_name, None)
+                            event_counts = tbl_counts_snapshot
+                            resnapshot_tables.append(tbl.table_name)
+                            self.audit.log(
+                                actor="pipeline_cdc", role="DATA_ENGINEER", layer="cdc",
+                                action="resnapshot_required", resource=table_id, status="HALTED",
                             )
-                        del pending_batches[tbl_pending_start:]
-                        deltas_for_wh.pop(tbl.table_name, None)
-                        resnapshot_tables.append(tbl.table_name)
-                        self.audit.log(
-                            actor="pipeline_cdc", role="DATA_ENGINEER", layer="cdc",
-                            action="resnapshot_required", resource=table_id, status="HALTED",
+                            break
+
+                        event_counts["received"] += res.received_count
+                        event_counts["unique"] += res.unique_count
+                        event_counts["duplicates"] += res.duplicate_count
+
+                        if not res.events:
+                            pending_batches.append((tbl, res, batch_prev_pos, []))
+                            break
+
+                        # Prevent intra-run overlap when draining multiple uncommitted batches.
+                        batch_events = [ev for ev in res.events if ev.event_id not in seen_event_ids]
+                        seen_event_ids.update(ev.event_id for ev in batch_events)
+
+                        # Validate CDC ops
+                        valid_events, bad_events = self.dq.validate_cdc_events(batch_events)
+                        for be in bad_events:
+                            self.dlq.enqueue(
+                                batch_id=res.batch_id, table_id=table_id, event_id=be.event_id,
+                                error_type="InvalidCDCEvent", error_message="Missing PK or required image",
+                                payload=be.model_dump(),
+                            )
+                        if bad_events:
+                            self.audit.log(
+                                actor="pipeline_cdc", role="DATA_ENGINEER", layer="quality",
+                                action="invalid_cdc_events_dlq", resource=table_id, status="DEAD_LETTERED",
+                                details={"count": len(bad_events), "batch_id": res.batch_id},
+                            )
+
+                        # Enforce governance on BOTH before_image and after_image of every CDC event!
+                        gov_events, suspended, upgraded = self.governance.govern_cdc_events(
+                            eng_ctx, valid_events, primary_keys=set(tbl.primary_keys)
                         )
-                        break
+                        if suspended:
+                            suspended_tables.append(tbl.table_name)
+                            self.batches.fail_batch(
+                                res.batch_id, f"Suspended: sensitivity upgrade on {upgraded}", status="FAILED"
+                            )
+                            self.audit.log(
+                                actor="pipeline_cdc", role="DATA_ENGINEER", layer="governance",
+                                action="cdc_publication_suspended", resource=table_id, status="SUSPENDED",
+                                details={"upgraded_columns": upgraded},
+                            )
+                            # Checkpoint intentionally NOT advanced!
+                            break
 
-                    event_counts["received"] += res.received_count
-                    event_counts["unique"] += res.unique_count
-                    event_counts["duplicates"] += res.duplicate_count
+                        # Build minimal delta rows for incremental star-schema update
+                        delta_rows = deltas_for_wh.setdefault(tbl.table_name, [])
+                        for ev in gov_events:
+                            if ev.operation == "DELETE":
+                                row = dict(ev.before_image or ev.primary_key)
+                                row["_is_deleted"] = True
+                                row["_cdc_event_ts"] = ev.event_timestamp
+                                row["_cdc_pos"] = ev.source_position
+                                delta_rows.append(row)
+                            else:
+                                if ev.operation == "UPDATE" and pk_change_parts(
+                                    ev.before_image, ev.after_image, ev.primary_key, tbl.primary_keys
+                                ) is not None:
+                                    del_row = dict(ev.before_image or {})
+                                    del_row["_is_deleted"] = True
+                                    del_row["_cdc_event_ts"] = ev.event_timestamp
+                                    del_row["_cdc_pos"] = ev.source_position
+                                    delta_rows.append(del_row)
+                                row = dict(ev.after_image or {})
+                                row["_is_deleted"] = False
+                                row["_cdc_event_ts"] = ev.event_timestamp
+                                row["_cdc_pos"] = ev.source_position
+                                delta_rows.append(row)
 
-                    if not res.events:
-                        pending_batches.append((tbl, res, batch_prev_pos, []))
-                        break
-
-                    # Prevent intra-run overlap when draining multiple uncommitted batches.
-                    batch_events = [ev for ev in res.events if ev.event_id not in seen_event_ids]
-                    seen_event_ids.update(ev.event_id for ev in batch_events)
-
-                    # Validate CDC ops
-                    valid_events, bad_events = self.dq.validate_cdc_events(batch_events)
-                    for be in bad_events:
-                        self.dlq.enqueue(
-                            batch_id=res.batch_id, table_id=table_id, event_id=be.event_id,
-                            error_type="InvalidCDCEvent", error_message="Missing PK or required image",
-                            payload=be.model_dump(),
-                        )
-                    if bad_events:
-                        self.audit.log(
-                            actor="pipeline_cdc", role="DATA_ENGINEER", layer="quality",
-                            action="invalid_cdc_events_dlq", resource=table_id, status="DEAD_LETTERED",
-                            details={"count": len(bad_events), "batch_id": res.batch_id},
-                        )
-
-                    # Enforce governance on BOTH before_image and after_image of every CDC event!
-                    gov_events, suspended, upgraded = self.governance.govern_cdc_events(
-                        eng_ctx, valid_events, primary_keys=set(tbl.primary_keys)
-                    )
-                    if suspended:
-                        suspended_tables.append(tbl.table_name)
+                        pending_batches.append((tbl, res, batch_prev_pos, gov_events))
+                        cur_pos = res.end_position
+                        if not res.has_more:
+                            break
+                except Exception as tbl_exc:
+                    for _, pf_res, _, _ in pending_batches[tbl_pending_start:]:
                         self.batches.fail_batch(
-                            res.batch_id, f"Suspended: sensitivity upgrade on {upgraded}", status="FAILED"
-                        )
-                        self.audit.log(
-                            actor="pipeline_cdc", role="DATA_ENGINEER", layer="governance",
-                            action="cdc_publication_suspended", resource=table_id, status="SUSPENDED",
-                            details={"upgraded_columns": upgraded},
-                        )
-                        # Checkpoint intentionally NOT advanced!
-                        break
-
-                    if gov_events and not tbl.primary_keys:
-                        self.batches.fail_batch(
-                            res.batch_id,
-                            f"Incremental merge for '{tbl.table_name}' requires primary_keys.",
+                            pf_res.batch_id,
+                            f"Table sync failed: {type(tbl_exc).__name__}: {tbl_exc}",
                             status="FAILED",
                         )
-                        raise ValueError(
-                            f"Incremental merge for '{tbl.table_name}' requires primary_keys."
-                        )
-
-                    # Build minimal delta rows for incremental star-schema update
-                    delta_rows = deltas_for_wh.setdefault(tbl.table_name, [])
-                    for ev in gov_events:
-                        if ev.operation == "DELETE":
-                            row = dict(ev.before_image or ev.primary_key)
-                            row["_is_deleted"] = True
-                            row["_cdc_event_ts"] = ev.event_timestamp
-                            row["_cdc_pos"] = ev.source_position
-                            delta_rows.append(row)
-                        else:
-                            if ev.operation == "UPDATE" and pk_change_parts(
-                                ev.before_image, ev.after_image, ev.primary_key, tbl.primary_keys
-                            ) is not None:
-                                del_row = dict(ev.before_image or {})
-                                del_row["_is_deleted"] = True
-                                del_row["_cdc_event_ts"] = ev.event_timestamp
-                                del_row["_cdc_pos"] = ev.source_position
-                                delta_rows.append(del_row)
-                            row = dict(ev.after_image or {})
-                            row["_is_deleted"] = False
-                            row["_cdc_event_ts"] = ev.event_timestamp
-                            row["_cdc_pos"] = ev.source_position
-                            delta_rows.append(row)
-
-                    pending_batches.append((tbl, res, batch_prev_pos, gov_events))
-                    cur_pos = res.end_position
-                    if not res.has_more:
-                        break
+                    del pending_batches[tbl_pending_start:]
+                    deltas_for_wh.pop(tbl.table_name, None)
+                    event_counts = tbl_counts_snapshot
+                    err_str = f"{type(tbl_exc).__name__}: {tbl_exc}"
+                    failed_tables[tbl.table_name] = err_str
+                    self.audit.log(
+                        actor="pipeline_cdc", role="DATA_ENGINEER", layer="cdc",
+                        action="table_sync_failed", resource=table_id, status="FAILED",
+                        details={"error_type": type(tbl_exc).__name__, "error": str(tbl_exc)[:300]},
+                    )
+                    continue
 
             # Publish warehouse BEFORE merging Silver / committing CDC checkpoints so failures leave
             # Silver, warehouse, processed_events, and checkpoints clean for idempotent retry.
@@ -425,6 +447,7 @@ class TenantPipeline:
             "events": event_counts,
             "suspended_tables": suspended_tables,
             "resnapshot_tables": resnapshot_tables,
+            "failed_tables": failed_tables,
             "warehouse_update": wh_res.model_dump() if wh_res else None,
         }
 

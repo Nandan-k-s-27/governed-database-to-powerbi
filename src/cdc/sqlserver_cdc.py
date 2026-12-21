@@ -192,6 +192,10 @@ class SQLServerCDCConnector(BaseCDCConnector):
         if not from_position or int(cur_ver) <= int(from_position):
             return CDCBatchFetch(events=[], start_position=cur_ver, end_position=cur_ver)
 
+        if not table.primary_keys:
+            raise ValueError(
+                f"SQL Server Change Tracking for '{table.table_name}' requires primary_keys."
+            )
         table_id = f"{self.db.config.connection_id}::{table.table_id}"
         qtable = f"[{table.schema_name}].[{table.table_name}]"
         join_cond = " AND ".join(f"ct.[{pk}] = t.[{pk}]" for pk in table.primary_keys)
