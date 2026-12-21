@@ -48,9 +48,16 @@ class PostgresCDCConnector(BaseCDCConnector):
             raise ValueError(f"Invalid PostgreSQL replication slot name: {self.slot_name!r}")
         self.connector_id = connector_id or f"postgres_cdc::{db_connector.config.connection_id}"
 
+    def normalize_position(self, position: str | None) -> str:
+        if position is None:
+            return "0/0"
+        cleaned = str(position).strip()
+        return "0/0" if cleaned in ("", "0") else cleaned
+
     def position_sort_key(self, position: str) -> tuple:
+        normalized = self.normalize_position(position)
         try:
-            hi, lo = parse_pg_lsn(position)
+            hi, lo = parse_pg_lsn(normalized)
             return (0, hi, lo)
         except ValueError:
             return (1, str(position))
@@ -79,7 +86,8 @@ class PostgresCDCConnector(BaseCDCConnector):
         from_position: str | None,
         batch_size: int = 5_000,
     ) -> CDCBatchFetch:
-        if from_position and not self.check_log_retention(table, from_position):
+        norm_from = self.normalize_position(from_position) if from_position is not None else None
+        if norm_from and not self.check_log_retention(table, norm_from):
             raise SourceLogExpiredError(
                 f"PostgreSQL replication slot '{self.slot_name}' is missing or WAL status is 'lost'."
             )
@@ -91,11 +99,11 @@ class PostgresCDCConnector(BaseCDCConnector):
             """,
             {"slot_name": self.slot_name, "max_changes": int(batch_size)},
         )
-        events = self._parse_wal2json_rows(table, rows, from_position)
-        end_pos = rows[-1]["lsn"] if rows else (from_position or self.capture_current_position())
+        events = self._parse_wal2json_rows(table, rows, norm_from)
+        end_pos = rows[-1]["lsn"] if rows else (norm_from or self.capture_current_position())
         return CDCBatchFetch(
             events=events,
-            start_position=from_position,
+            start_position=norm_from,
             end_position=str(end_pos),
             has_more=(len(rows) >= batch_size),
         )

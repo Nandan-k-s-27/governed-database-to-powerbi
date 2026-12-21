@@ -169,10 +169,15 @@ class TenantPipeline:
             if not rec.balanced:
                 raise RuntimeError(rec.message)
 
+            init_pos = (
+                cdc_connector.normalize_position(lr.snapshot_position)
+                if cdc_connector is not None
+                else (lr.snapshot_position or "0")
+            )
             self.merge.publish_initial_snapshot(
                 lr.table_name, dq_out.valid_rows,
                 batch_id=lr.batch_id, primary_keys=t_meta.primary_keys,
-                snapshot_position=lr.snapshot_position or "0",
+                snapshot_position=init_pos,
             )
             processed_deltas[lr.table_name] = dq_out.valid_rows
 
@@ -181,7 +186,7 @@ class TenantPipeline:
                     connector_id=cdc_connector.connector_id,
                     connection_id=connector.config.connection_id,
                     table_id=lr.table_id,
-                    snapshot_position=lr.snapshot_position or "0",
+                    snapshot_position=init_pos,
                     committed_batch_id=lr.batch_id,
                 )
 

@@ -1703,3 +1703,94 @@ def test_bug18_raw_cdc_primary_key_json_is_encrypted_when_enabled(tmp_path: Path
         assert vault.decrypt_text(pk_val, "t_b18") == '{"email": "secret.pk@example.com"}'
     finally:
         conn.close()
+
+
+# --- Bug 19: Postgres position "0" sorts AFTER every real LSN ---
+
+
+def test_bug19_postgres_position_zero_normalized_for_lsn_sort_and_merge(tmp_path: Path) -> None:
+    from src.cdc import CDCEvent, make_event_id
+    from src.cdc.postgres_cdc import PostgresCDCConnector, parse_pg_lsn
+    from src.connectors import PostgresConnector
+    from src.connectors.base_connector import DiscoveredColumn, DiscoveredTable
+    from src.processing import IncrementalMergeEngine
+
+    pg = PostgresCDCConnector(
+        PostgresConnector(
+            ConnectionConfig(connection_id="pg19", tenant_id="t_b19", name="pg", dialect="postgresql", database_name="db")
+        )
+    )
+    assert pg.position_sort_key("0") == (0, 0, 0)
+    assert pg.position_sort_key("0") < pg.position_sort_key("0/1")
+    assert pg.position_sort_key("0") < pg.position_sort_key("16/B374D848")
+    assert pg.normalize_position(None) == "0/0"
+    assert pg.normalize_position("0") == "0/0"
+    assert pg.normalize_position("0/1234") == "0/1234"
+    # parse_pg_lsn still rejects malformed LSNs
+    with pytest.raises(ValueError):
+        parse_pg_lsn("not-an-lsn")
+
+    # _parse_wal2json_rows with from_position="0" must NOT skip real LSN events
+    pg_tbl = DiscoveredTable(
+        database_name="db", schema_name="public", table_name="orders",
+        columns=[
+            DiscoveredColumn(name="id", ordinal_position=0, data_type="INT", is_primary_key=True),
+            DiscoveredColumn(name="amt", ordinal_position=1, data_type="REAL"),
+        ],
+        primary_keys=["id"],
+    )
+    evs = pg._parse_wal2json_rows(
+        pg_tbl,
+        [{
+            "lsn": "0/1000", "xid": "1",
+            "data": '{"change":[{"kind":"update","schema":"public","table":"orders","columnnames":["id","amt"],"columnvalues":[1,250.0]}]}',
+        }],
+        from_position="0",
+    )
+    assert len(evs) == 1
+
+    # IncrementalMergeEngine with legacy _cdc_pos="0" must apply UPDATE at real LSN (not ignore as late)
+    merge = IncrementalMergeEngine(PlatformSettings(storage_root=tmp_path / "m").tenant_paths("t_b19"))
+    merge.publish_initial_snapshot("orders", [{"id": 1, "amt": 100.0}], batch_id="b0", primary_keys=["id"], snapshot_position="0")
+    upd = CDCEvent(
+        event_id=make_event_id(
+            tenant_id="t_b19", connection_id="pg19", table_id="pg19::public.orders",
+            source_position="0/1000", operation="UPDATE", primary_key={"id": 1},
+        ),
+        tenant_id="t_b19", database_id="db", connection_id="pg19", table_name="orders",
+        table_id="pg19::public.orders", primary_key={"id": 1}, operation="UPDATE",
+        after_image={"id": 1, "amt": 250.0}, source_position="0/1000",
+        event_timestamp="2026-01-01T00:00:00Z",
+    )
+    m_res = merge.apply_cdc_events(
+        "orders", [upd], batch_id="b1", primary_keys=["id"], position_sort_key=pg.position_sort_key,
+    )
+    assert m_res.late_events_ignored == 0
+    assert m_res.updates_applied == 1
+    df = merge.reader.read_directory_polars(merge.paths.processed_table_dir("orders"))
+    assert df["amt"][0] == 250.0
+
+    # run_initial_load with PostgresCDCConnector returning "0" stores "0/0"
+    src_db = tmp_path / "b19.db"
+    wc = sqlite3.connect(str(src_db))
+    wc.executescript(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, amt REAL); INSERT INTO orders VALUES (1, 100.0);"
+    )
+    wc.commit()
+    wc.close()
+    sconn = create_connector(ConnectionConfig(
+        connection_id="b19s", tenant_id="t_b19i", name="s", dialect="sqlite", database_name=str(src_db), read_only=True
+    ))
+    try:
+        pipe = TenantPipeline("t_b19i", settings=PlatformSettings(storage_root=tmp_path / "s"))
+        pg_init = PostgresCDCConnector(
+            PostgresConnector(ConnectionConfig(connection_id="b19s", tenant_id="t_b19i", name="pg", dialect="postgresql", database_name="db"))
+        )
+        pg_init.capture_current_position = lambda: "0"  # type: ignore[method-assign]
+        pipe.run_initial_load(sconn, cdc_connector=pg_init)
+        cp = pipe.checkpoints.get(pg_init.connector_id, "b19s::main.orders")
+        assert cp is not None and cp.last_committed_position == "0/0"
+        proc_df = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("orders"))
+        assert proc_df["_cdc_pos"][0] == "0/0"
+    finally:
+        sconn.close()

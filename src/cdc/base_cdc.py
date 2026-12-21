@@ -189,6 +189,10 @@ class BaseCDCConnector(ABC):
         batch_size: int = 5_000,
     ) -> CDCBatchFetch: ...
 
+    def normalize_position(self, position: str | None) -> str:
+        """Normalize initial/legacy position strings for this connector."""
+        return "0" if position is None else str(position)
+
     def position_sort_key(self, position: str) -> tuple:
         """Override for hex LSN or binlog file:offset ordering."""
         try:
