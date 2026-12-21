@@ -1164,3 +1164,99 @@ def test_bug11_mixed_types_quarantined_and_schema_unified_across_chunks_and_cdc(
             pipe.merge.apply_cdc_events("metrics", [bad_ev], batch_id="bad99", primary_keys=["id"])
     finally:
         conn.close()
+
+
+# --- Bug 12: Broken date_to_surrogate_key parsing & unbounded DimDate sentinel expansion ---
+
+
+def test_bug12_date_to_surrogate_key_validates_dates_and_bounds_dim_date_sentinel(
+    tmp_path: Path,
+) -> None:
+    from datetime import date, datetime, timezone
+    from src.modeling import (
+        DimensionGenerator,
+        DimensionSpec,
+        FactSpec,
+        RelationshipSpec,
+        StarSchemaSpec,
+        UNKNOWN_SK,
+        date_to_surrogate_key,
+    )
+    from src.warehouse import IncrementalWarehouseTransformer
+
+    # Invalid & ambiguous dates must return UNKNOWN_SK (-1)
+    assert date_to_surrogate_key("2026-02-30") == UNKNOWN_SK
+    assert date_to_surrogate_key("20260230") == UNKNOWN_SK
+    assert date_to_surrogate_key("03/04/2026") == UNKNOWN_SK
+    assert date_to_surrogate_key("2026-03-04T99:99:99Z") == UNKNOWN_SK
+    assert date_to_surrogate_key("9999-12-31") == UNKNOWN_SK
+    assert date_to_surrogate_key("0001-01-01") == UNKNOWN_SK
+    assert date_to_surrogate_key(True) == UNKNOWN_SK
+    assert date_to_surrogate_key("") == UNKNOWN_SK
+
+    # Valid formats must parse accurately
+    assert date_to_surrogate_key("2026-1-5") == 20260105
+    assert date_to_surrogate_key("2026-03-04") == 20260304
+    assert date_to_surrogate_key("2026-03-04T12:30:00Z") == 20260304
+    assert date_to_surrogate_key("20260304") == 20260304
+    assert date_to_surrogate_key(20260304) == 20260304
+    assert date_to_surrogate_key(date(2026, 3, 4)) == 20260304
+    assert date_to_surrogate_key(datetime(2026, 3, 4, 10, 0, tzinfo=timezone.utc)) == 20260304
+    # 1700000000 == 2023-11-14T22:13:20Z (seconds) and *1000 (milliseconds)
+    assert date_to_surrogate_key(1700000000) == 20231114
+    assert date_to_surrogate_key(1700000000000) == 20231114
+    assert date_to_surrogate_key(1700000000.5) == 20231114
+
+    # build_dim_date rejects unbounded ranges explicitly
+    with pytest.raises(ValueError, match="year"):
+        DimensionGenerator().build_dim_date(start_year=2022, end_year=9999)
+
+    # Year-9999 sentinel in a fact row must NOT blow up DimDate and must keep RI valid
+    paths = PlatformSettings(storage_root=tmp_path / "storage").tenant_paths("t_b12")
+    from src.config.control_plane import ControlPlaneDB
+
+    cp = ControlPlaneDB.for_tenant(paths)
+    wh = IncrementalWarehouseTransformer(paths, cp)
+    spec = StarSchemaSpec(
+        tenant_id="t_b12",
+        dimensions=[
+            DimensionSpec(
+                name="DimDate",
+                source_table="__generated__",
+                surrogate_key="date_sk",
+                natural_keys=["date_iso"],
+                attributes=["date_iso", "year", "quarter", "month_number", "month_name", "year_month"],
+                scd_type=0,
+            ),
+        ],
+        facts=[
+            FactSpec(
+                name="FactSale",
+                source_table="sales",
+                grain_description="per sale_id",
+                natural_keys=["sale_id"],
+                date_column="sale_date",
+                numeric_columns=["amount"],
+            )
+        ],
+        relationships=[
+            RelationshipSpec(
+                from_table="FactSale", from_column="date_sk", to_table="DimDate", to_column="date_sk"
+            )
+        ],
+    )
+    res = wh.apply_source_deltas(
+        spec,
+        {
+            "sales": [
+                {"sale_id": 1, "sale_date": "2026-06-01", "amount": 50.0},
+                {"sale_id": 2, "sale_date": "9999-12-31", "amount": 0.0},
+            ]
+        },
+        full_rebuild=True,
+    )
+    assert res.ri_valid is True
+    dd = wh.publisher.load_current_table("DimDate")
+    assert dd.height < 5_000
+    f = wh.publisher.load_current_table("FactSale")
+    assert f.filter(pl.col("sale_id") == 2)["date_sk"][0] == UNKNOWN_SK

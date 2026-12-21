@@ -17,6 +17,7 @@ from src.modeling import (
     SCDManager,
     StarSchemaSpec,
 )
+from src.modeling.surrogate_keys import MAX_DIM_DATE_YEAR, MIN_DIM_DATE_YEAR
 from .dependency_graph import WarehouseDependencyGraph
 from .snapshot_publisher import PublishedWarehouseSnapshot, WarehouseSnapshotPublisher
 
@@ -196,14 +197,15 @@ class IncrementalWarehouseTransformer:
                 if not f_df.is_empty() and "date_sk" in f_df.columns:
                     for dk in f_df["date_sk"].drop_nulls().unique().to_list():
                         dk_i = int(dk)
-                        if dk_i > 19000101:
-                            needed_years.append(dk_i // 10000)
+                        yr = dk_i // 10000
+                        if dk_i > 19000101 and MIN_DIM_DATE_YEAR <= yr <= MAX_DIM_DATE_YEAR:
+                            needed_years.append(yr)
             if needed_years:
                 cur_dd = current_dims["DimDate"]
                 cur_min_y = int(cur_dd.filter(pl.col("date_sk") > 19000101)["year"].min()) if not cur_dd.is_empty() else 2022
                 cur_max_y = int(cur_dd.filter(pl.col("date_sk") > 19000101)["year"].max()) if not cur_dd.is_empty() else 2030
-                new_min_y = min(cur_min_y, min(needed_years))
-                new_max_y = max(cur_max_y, max(needed_years))
+                new_min_y = max(MIN_DIM_DATE_YEAR, min(cur_min_y, min(needed_years)))
+                new_max_y = min(MAX_DIM_DATE_YEAR, max(cur_max_y, max(needed_years)))
                 if new_min_y < cur_min_y or new_max_y > cur_max_y:
                     expanded_dd = self.dim_gen.build_dim_date(start_year=new_min_y, end_year=new_max_y)
                     current_dims["DimDate"] = expanded_dd

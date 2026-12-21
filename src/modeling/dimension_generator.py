@@ -9,7 +9,12 @@ import polars as pl
 
 from .scd_manager import SCDApplyStats, SCDManager
 from .specs import DimensionSpec
-from .surrogate_keys import UNKNOWN_SK, date_to_surrogate_key
+from .surrogate_keys import (
+    MAX_DIM_DATE_YEAR,
+    MIN_DIM_DATE_YEAR,
+    UNKNOWN_SK,
+    date_to_surrogate_key,
+)
 
 
 class DimensionGenerator:
@@ -19,6 +24,11 @@ class DimensionGenerator:
         self.scd = scd_manager or SCDManager()
 
     def build_dim_date(self, start_year: int = 2022, end_year: int = 2030) -> pl.DataFrame:
+        if start_year < MIN_DIM_DATE_YEAR or end_year > MAX_DIM_DATE_YEAR or start_year > end_year:
+            raise ValueError(
+                f"DimDate year range [{start_year}, {end_year}] outside allowed bounds "
+                f"[{MIN_DIM_DATE_YEAR}, {MAX_DIM_DATE_YEAR}]."
+            )
         cur = date(start_year, 1, 1)
         end = date(end_year, 12, 31)
         rows: list[dict[str, Any]] = [
