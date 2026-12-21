@@ -588,10 +588,17 @@ class TenantPipeline:
         horizon: int = 6,
     ) -> DemandForecastResult:
         spec = self.load_star_schema_spec()
-        fact = next(
-            (f for f in spec.facts if fact_table is None or f.name == fact_table),
-            spec.facts[0],
-        )
+        if not spec.facts:
+            raise ValueError("No fact tables found in star schema spec for forecasting.")
+        if fact_table is None:
+            fact = spec.facts[0]
+        else:
+            fact = next((f for f in spec.facts if f.name == fact_table), None)
+            if fact is None:
+                available = ", ".join(f.name for f in spec.facts)
+                raise ValueError(
+                    f"Unknown fact table '{fact_table}'. Available fact tables: {available}."
+                )
         df = self.publisher.load_current_table(fact.name)
         d_col = date_column or fact.date_column
         v_col = value_column or (fact.numeric_columns[0] if fact.numeric_columns else None)

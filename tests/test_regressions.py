@@ -2350,3 +2350,36 @@ def test_bug27_tmdl_m_paths_dynamic_rangestart_and_refreshpolicy_partition(tmp_p
         assert any("partition" in e.lower() for e in v_bad.errors)
     finally:
         conn.close()
+
+
+# --- Bug 28: forecast_demand("NoSuchFact") silently falls back to spec.facts[0] ---
+
+
+def test_bug28_forecast_demand_raises_on_unknown_or_missing_fact(tmp_path: Path) -> None:
+    from src.modeling import FactSpec, StarSchemaSpec
+
+    pipe = TenantPipeline("t_b28", settings=PlatformSettings(storage_root=tmp_path / "storage"))
+
+    # 1. Empty facts list -> clear ValueError (not raw IndexError)
+    pipe._spec_path.write_text(
+        StarSchemaSpec(tenant_id="t_b28", facts=[]).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="No fact tables"):
+        pipe.forecast_demand()
+
+    # 2. Non-empty facts list with unknown fact_table -> clear ValueError naming missing + available facts
+    pipe._spec_path.write_text(
+        StarSchemaSpec(
+            tenant_id="t_b28",
+            facts=[
+                FactSpec(
+                    name="FactOrder", source_table="orders", grain_description="one row per order_id",
+                    natural_keys=["order_id"], date_column="order_date", numeric_columns=["amount"],
+                )
+            ],
+        ).model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="NoSuchFact"):
+        pipe.forecast_demand("NoSuchFact")
