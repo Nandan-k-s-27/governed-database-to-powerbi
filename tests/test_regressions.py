@@ -8,7 +8,11 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from src.cdc import SQLiteSimulatedCDCConnector, install_sqlite_cdc_triggers
+from src.cdc import (
+    SQLiteSimulatedCDCConnector,
+    SourceLogExpiredError,
+    install_sqlite_cdc_triggers,
+)
 from src.config import PlatformSettings
 from src.connectors import ConnectionConfig, create_connector
 from src.metadata import SchemaDiscoveryService
@@ -357,3 +361,79 @@ def test_bug4_keyless_fact_appends_safely_without_duplicating_on_replay() -> Non
     )
     assert del_rep_stats.deletes == 0
     assert sorted(del_replay.filter(~pl.col("_is_deleted"))["value"].to_list()) == [1, 3, 3]
+
+
+# --- Bug 5: Emptied _cdc_change_log goes undetected by check_log_retention ---
+
+
+def test_bug5_emptied_sqlite_cdc_log_triggers_resnapshot_required(tmp_path: Path) -> None:
+    src_db = tmp_path / "log_empty.db"
+    c = sqlite3.connect(str(src_db))
+    c.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+    c.commit()
+    c.close()
+    install_sqlite_cdc_triggers(src_db, "items", ["id"], ["id", "val"])
+
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="b5",
+            tenant_id="t_b5",
+            name="B5",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        tbl = next(t for t in SchemaDiscoveryService().discover(conn) if t.table_name == "items")
+
+        # Fresh empty log with never-written sequence is valid at position 0
+        assert cdc.check_log_retention(tbl, "0") is True
+
+        # Insert 2 rows (seq 1, 2), then empty _cdc_change_log -> lost changes from pos 0
+        w = sqlite3.connect(str(src_db))
+        w.execute("INSERT INTO items VALUES (1, 'a')")
+        w.execute("INSERT INTO items VALUES (2, 'b')")
+        w.execute("DELETE FROM _cdc_change_log")
+        w.commit()
+        w.close()
+
+        assert cdc.check_log_retention(tbl, "0") is False
+        with pytest.raises(SourceLogExpiredError):
+            cdc.extract_changes(tbl, "0")
+
+        # capture_current_position must honor sqlite_sequence even when log table is empty
+        assert cdc.capture_current_position() == "2"
+        # No changes lost after seq 2 when seq == 2 and log is empty
+        assert cdc.check_log_retention(tbl, "2") is True
+
+        # Insert 2 more rows (seq 3, 4), then empty _cdc_change_log -> lost changes from pos 2
+        w = sqlite3.connect(str(src_db))
+        w.execute("INSERT INTO items VALUES (3, 'c')")
+        w.execute("INSERT INTO items VALUES (4, 'd')")
+        w.execute("DELETE FROM _cdc_change_log")
+        w.commit()
+        w.close()
+
+        assert cdc.check_log_retention(tbl, "2") is False
+        with pytest.raises(SourceLogExpiredError):
+            cdc.extract_changes(tbl, "2")
+
+        # Resetting sqlite_sequence while consumer is at pos 2 must also fail retention
+        w = sqlite3.connect(str(src_db))
+        w.execute("DELETE FROM sqlite_sequence WHERE name = '_cdc_change_log'")
+        w.commit()
+        w.close()
+        assert cdc.check_log_retention(tbl, "2") is False
+
+        # Purging seq 1 while seq 2 remains must fail retention for consumer at pos 0
+        w = sqlite3.connect(str(src_db))
+        w.execute("INSERT INTO items VALUES (5, 'e')")
+        w.execute("INSERT INTO items VALUES (6, 'f')")
+        w.execute("DELETE FROM _cdc_change_log WHERE seq_id = 1")
+        w.commit()
+        w.close()
+        assert cdc.check_log_retention(tbl, "0") is False
+    finally:
+        conn.close()

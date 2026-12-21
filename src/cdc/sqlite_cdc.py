@@ -133,25 +133,51 @@ class SQLiteSimulatedCDCConnector(BaseCDCConnector):
         self.db = db_connector
         self.connector_id = connector_id or f"sqlite_sim_cdc::{db_connector.config.connection_id}"
 
+    def _read_sqlite_sequence(self) -> int | None:
+        has_seq = self.db.execute_read_only(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+        )
+        if not has_seq:
+            return None
+        seq_rows = self.db.execute_read_only(
+            "SELECT seq FROM sqlite_sequence WHERE name = '_cdc_change_log'"
+        )
+        if not seq_rows or seq_rows[0]["seq"] is None:
+            return None
+        return int(seq_rows[0]["seq"])
+
     def capture_current_position(self) -> str:
         rows = self.db.execute_read_only(
             "SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM _cdc_change_log"
         )
-        return str(int(rows[0]["max_seq"])) if rows else "0"
+        max_seq = int(rows[0]["max_seq"]) if rows else 0
+        seq_val = self._read_sqlite_sequence()
+        return str(max(max_seq, seq_val or 0))
 
     def check_log_retention(self, table: DiscoveredTable, last_position: str) -> bool:
         try:
             last_i = int(last_position)
         except (TypeError, ValueError):
             return False
+        if last_i < 0:
+            return False
         rows = self.db.execute_read_only(
             "SELECT MIN(seq_id) AS min_seq, MAX(seq_id) AS max_seq FROM _cdc_change_log"
         )
+        seq_val = self._read_sqlite_sequence()
         if not rows or rows[0]["min_seq"] is None:
-            return True
+            if seq_val is None:
+                # Fresh never-written log is only valid from position 0; otherwise log/sequence was reset.
+                return last_i == 0
+            return seq_val == last_i
         min_i = int(rows[0]["min_seq"])
-        # If events were purged strictly past last_position + 1, retention expired
-        return last_i == 0 or last_i >= min_i - 1
+        max_i = int(rows[0]["max_seq"])
+        if seq_val is not None and seq_val < last_i:
+            return False
+        if max_i < last_i:
+            return False
+        # If events were purged strictly past last_position + 1, retention expired.
+        return last_i >= min_i - 1
 
     def extract_changes(
         self,
