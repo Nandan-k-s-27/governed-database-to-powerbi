@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -28,33 +29,35 @@ def _power_query_parquet_m(
     parquet_dir: Path,
     incremental_date_col: str | None = None,
     convert_date_iso: bool = False,
+    indent: str = "\t\t\t",
 ) -> list[str]:
     """Generate Power Query M expression reading Parquet directory with RangeStart/RangeEnd filter."""
-    folder = str(parquet_dir.resolve()).replace('"', '""').replace("\\", "\\\\")
+    # Power Query M text literals treat backslashes literally; only double quotes are doubled.
+    folder = str(parquet_dir.resolve()).replace('"', '""')
     lines = [
-        "\t\tlet",
-        f'\t\t    Folder = Folder.Files("{folder}"),',
-        '\t\t    ParquetFiles = Table.SelectRows(Folder, each [Extension] = ".parquet"),',
-        '\t\t    Tables = Table.AddColumn(ParquetFiles, "Data", each Parquet.Document([Content])),',
-        "\t\t    Combined = Table.Combine(Tables[Data]),",
+        f"{indent}let",
+        f'{indent}    Folder = Folder.Files("{folder}"),',
+        f'{indent}    ParquetFiles = Table.SelectRows(Folder, each [Extension] = ".parquet"),',
+        f'{indent}    Tables = Table.AddColumn(ParquetFiles, "Data", each Parquet.Document([Content])),',
+        f"{indent}    Combined = Table.Combine(Tables[Data]),",
     ]
     prev_step = "Combined"
     if convert_date_iso:
         # Ensure DATEADD() works natively in Power BI Desktop against a true dateTime column
         lines.append(
-            f'\t\t    TypedDate = Table.TransformColumns({prev_step}, {{{{"date_iso", each DateTime.From(_), type datetime}}}}),'
+            f'{indent}    TypedDate = Table.TransformColumns({prev_step}, {{{{"date_iso", each DateTime.From(_), type datetime}}}}),'
         )
         prev_step = "TypedDate"
     if incremental_date_col:
         lines.append(
-            f'\t\t    Filtered = Table.SelectRows({prev_step}, each DateTime.From([{incremental_date_col}]) >= RangeStart and DateTime.From([{incremental_date_col}]) < RangeEnd)'
+            f"{indent}    Filtered = Table.SelectRows({prev_step}, each DateTime.From([{incremental_date_col}]) >= RangeStart and DateTime.From([{incremental_date_col}]) < RangeEnd)"
         )
         prev_step = "Filtered"
     # Remove trailing comma on final step before 'in'
     if lines[-1].endswith(","):
         lines[-1] = lines[-1][:-1]
-    lines.append("\t\tin")
-    lines.append(f"\t\t    {prev_step}")
+    lines.append(f"{indent}in")
+    lines.append(f"{indent}    {prev_step}")
     return lines
 
 
@@ -71,6 +74,8 @@ class TMDLGenerator:
         enable_incremental_refresh: bool = True,
         incremental_rolling_years: int = 3,
         incremental_refresh_days: int = 30,
+        range_start: date | None = None,
+        range_end: date | None = None,
     ) -> list[Path]:
         defn_dir = semantic_model_dir / "definition"
         tables_dir = defn_dir / "tables"
@@ -113,14 +118,18 @@ class TMDLGenerator:
 
         # expressions.tmdl (RangeStart / RangeEnd for Incremental Refresh)
         if has_inc_fact:
+            rs = range_start or date(2000, 1, 1)
+            re_d = range_end or date(max(date.today().year + 2, rs.year + 1), 1, 1)
+            if re_d <= rs:
+                re_d = date(rs.year + 1, rs.month, min(rs.day, 28))
             expr_tmdl = defn_dir / "expressions.tmdl"
             expr_tmdl.write_text(
                 "\n".join(
                     [
-                        'expression RangeStart = #datetime(2022, 1, 1, 0, 0, 0) meta [IsParameterQuery=true, Type="DateTime", IsParameterQueryRequired=true]',
+                        f'expression RangeStart = #datetime({rs.year}, {rs.month}, {rs.day}, 0, 0, 0) meta [IsParameterQuery=true, Type="DateTime", IsParameterQueryRequired=true]',
                         "\tannotation PBI_ResultType = DateTime",
                         "",
-                        'expression RangeEnd = #datetime(2030, 12, 31, 0, 0, 0) meta [IsParameterQuery=true, Type="DateTime", IsParameterQueryRequired=true]',
+                        f'expression RangeEnd = #datetime({re_d.year}, {re_d.month}, {re_d.day}, 0, 0, 0) meta [IsParameterQuery=true, Type="DateTime", IsParameterQueryRequired=true]',
                         "\tannotation PBI_ResultType = DateTime",
                         "",
                     ]
@@ -246,6 +255,7 @@ class TMDLGenerator:
             lines.append("")
 
         if incremental_date_col:
+            m_expr = _power_query_parquet_m(parquet_dir, incremental_date_col=incremental_date_col)
             lines.append("\trefreshPolicy")
             lines.append("\t\tpolicyType: basic")
             lines.append("\t\trollingWindowGranularity: year")
@@ -254,10 +264,16 @@ class TMDLGenerator:
             lines.append(f"\t\tincrementalPeriods: {refresh_days}")
             lines.append("\t\tincrementalPeriodsOffset: -1")
             lines.append("\t\tsourceExpression =")
-            lines.extend(_power_query_parquet_m(parquet_dir, incremental_date_col=incremental_date_col))
+            lines.extend(m_expr)
+            lines.append("")
+            # TOM/TMDL requires at least one partition on every table even with refreshPolicy.
+            lines.append(f"\tpartition {tmdl_quote_name(fact.name)} = m")
+            lines.append("\t\tmode: import")
+            lines.append("\t\tsource =")
+            lines.extend(m_expr)
             lines.append("")
         else:
-            lines.append(f"\tpartition {fact.name} = m")
+            lines.append(f"\tpartition {tmdl_quote_name(fact.name)} = m")
             lines.append("\t\tmode: import")
             lines.append("\t\tsource =")
             lines.extend(_power_query_parquet_m(parquet_dir))

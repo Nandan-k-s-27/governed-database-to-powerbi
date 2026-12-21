@@ -2289,3 +2289,64 @@ def test_bug26_dimdate_tmdl_has_single_iskey_and_preserves_date_relationships(tm
         assert any("isKey" in e for e in v_bad.errors)
     finally:
         conn.close()
+
+
+# --- Bug 27: M doubled backslashes, RangeStart=2022-01-01 drops older facts, refreshPolicy w/o partition ---
+
+
+def test_bug27_tmdl_m_paths_dynamic_rangestart_and_refreshpolicy_partition(tmp_path: Path) -> None:
+    import re
+    from src.powerbi import ReportValidator
+
+    src_db = tmp_path / "b27.db"
+    wc = sqlite3.connect(str(src_db))
+    wc.executescript(
+        """
+        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, order_date TEXT NOT NULL, total_amount REAL NOT NULL);
+        INSERT INTO orders VALUES
+            (1, '2018-05-10', 100.0),
+            (2, '2032-12-31', 200.0);
+        """
+    )
+    wc.commit()
+    wc.close()
+
+    pipe = TenantPipeline("t_b27", settings=PlatformSettings(storage_root=tmp_path / "storage"))
+    conn = create_connector(ConnectionConfig(
+        connection_id="b27", tenant_id="t_b27", name="B27", dialect="sqlite",
+        database_name=str(src_db), read_only=True,
+    ))
+    try:
+        pipe.run_initial_load(conn)
+        build = pipe.design_and_build_warehouse(full_rebuild=True, project_name="B27BI")
+        sem_defn = Path(build["pbip"]["output_dir"]) / "B27BI.SemanticModel" / "definition"
+        fact_tmdl = (sem_defn / "tables" / "FactOrder.tmdl").read_text(encoding="utf-8")
+        expr_tmdl = (sem_defn / "expressions.tmdl").read_text(encoding="utf-8")
+
+        # 1. No doubled backslashes inside M Folder.Files("...") literal (M uses "" and #(...), not \)
+        m_folder = re.search(r'Folder\.Files\("([^"]+)"\)', fact_tmdl)
+        assert m_folder is not None
+        folder_lit = m_folder.group(1)
+        assert "\\\\" not in folder_lit, folder_lit
+        expected_dir = str(pipe.publisher.current_table_dir("FactOrder").resolve())
+        assert folder_lit == expected_dir
+
+        # 2. RangeStart/RangeEnd cover actual 2018-05-10 .. 2032-12-31 rows (exclusive end = 2033-01-01)
+        assert "expression RangeStart = #datetime(2018, 5, 10, 0, 0, 0)" in expr_tmdl, expr_tmdl
+        assert "expression RangeEnd = #datetime(2033, 1, 1, 0, 0, 0)" in expr_tmdl, expr_tmdl
+        assert "rollingWindowPeriods: 15" in fact_tmdl or int(re.search(r"rollingWindowPeriods:\s*(\d+)", fact_tmdl).group(1)) >= 15
+
+        # 3. Fact table with refreshPolicy MUST also declare an initial M partition
+        assert "\trefreshPolicy\n" in fact_tmdl
+        assert "\tpartition FactOrder = m\n" in fact_tmdl, fact_tmdl
+        assert "\t\tmode: import\n" in fact_tmdl
+        assert build["pbip"]["validation"]["valid"] is True
+
+        # Validator rejects a table with refreshPolicy and no partition
+        no_part = fact_tmdl.split("\tpartition FactOrder = m")[0]
+        (sem_defn / "tables" / "FactOrder.tmdl").write_text(no_part, encoding="utf-8")
+        v_bad = ReportValidator().validate_project(Path(build["pbip"]["pbip_path"]), expect_incremental_refresh=True)
+        assert v_bad.valid is False
+        assert any("partition" in e.lower() for e in v_bad.errors)
+    finally:
+        conn.close()

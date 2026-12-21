@@ -84,8 +84,10 @@ class ReportValidator:
                 measure_count += len(measures)
                 if "refreshPolicy" in txt:
                     inc_configured = True
-                if "partition " not in txt and "refreshPolicy" not in txt:
-                    errors.append(f"Table '{t_name}' has neither a partition nor a refreshPolicy.")
+                    if "sourceExpression" not in txt:
+                        errors.append(f"Table '{t_name}' defines refreshPolicy without sourceExpression.")
+                if "partition " not in txt:
+                    errors.append(f"Table '{t_name}' is missing a partition definition.")
                 key_count = len(re.findall(r"^\t\tisKey\s*$", txt, flags=re.M))
                 if key_count > 1:
                     errors.append(f"Table '{t_name}' marks {key_count} columns with isKey (at most 1 allowed).")

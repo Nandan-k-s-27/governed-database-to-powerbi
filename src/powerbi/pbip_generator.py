@@ -7,6 +7,7 @@ guide for opening & saving as .pbix (plus incremental refresh licensing notes).
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import json
 import uuid
 from pathlib import Path
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field
 from src.config.control_plane import ControlPlaneDB, utc_now_iso
 from src.config.settings import TenantPaths
 from src.modeling.specs import FactSpec, StarSchemaSpec
+from src.modeling.surrogate_keys import UNKNOWN_SK, date_to_surrogate_key
 from src.storage.parquet_reader import ParquetReader
 from src.warehouse.snapshot_publisher import WarehouseSnapshotPublisher
 from .report_validator import PBIPValidationReport, ReportValidator
@@ -189,11 +191,34 @@ class PBIPGenerator:
         sem_dir.mkdir(parents=True, exist_ok=True)
         rep_dir.mkdir(parents=True, exist_ok=True)
 
-        # Read actual published Parquet schemas (no guesses)
+        # Read actual published Parquet schemas and derive RangeStart/RangeEnd bounds (no guesses)
         table_schemas: dict[str, list[tuple[str, pl.DataType]]] = {}
+        fact_dates: list[date] = []
+        inc_cols_by_fact = {
+            f.name: f.incremental_refresh_date_col
+            for f in spec.facts
+            if enable_incremental_refresh and f.incremental_refresh_date_col
+        }
         for t_name, t_dir in snap.tables.items():
             df = self.reader.read_directory_polars(Path(t_dir))
             table_schemas[t_name] = list(df.schema.items())
+            d_col = inc_cols_by_fact.get(t_name)
+            if d_col and d_col in df.columns and not df.is_empty():
+                for raw_d in df[d_col].drop_nulls().to_list():
+                    sk = date_to_surrogate_key(raw_d)
+                    if sk != UNKNOWN_SK:
+                        fact_dates.append(date(sk // 10000, (sk // 100) % 100, sk % 100))
+
+        if fact_dates:
+            min_d = min(fact_dates)
+            max_d = max(fact_dates)
+            range_start: date | None = min_d
+            range_end: date | None = max_d + timedelta(days=1)
+            rolling_years = max(3, (max(date.today().year, max_d.year) - min_d.year) + 1)
+        else:
+            range_start = None
+            range_end = None
+            rolling_years = 3
 
         written: list[Path] = []
 
@@ -215,6 +240,9 @@ class PBIPGenerator:
             table_paths=stable_paths,
             table_schemas=table_schemas,
             enable_incremental_refresh=enable_incremental_refresh,
+            incremental_rolling_years=rolling_years,
+            range_start=range_start,
+            range_end=range_end,
         )
         written.extend(tmdl_files)
 
