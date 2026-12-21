@@ -2383,3 +2383,56 @@ def test_bug28_forecast_demand_raises_on_unknown_or_missing_fact(tmp_path: Path)
     )
     with pytest.raises(ValueError, match="NoSuchFact"):
         pipe.forecast_demand("NoSuchFact")
+
+
+# --- Bug 29: CDC sync stops after 100 batches per table without reporting backlog ---
+
+
+def test_bug29_cdc_sync_reports_backlog_when_batch_limit_hit(tmp_path: Path) -> None:
+    from src.cdc import CDCEvent, make_event_id
+    from src.cdc.base_cdc import CDCBatchFetch
+
+    src_db = tmp_path / "b29.db"
+    wc = sqlite3.connect(str(src_db))
+    wc.executescript("CREATE TABLE orders (id INTEGER PRIMARY KEY, amt REAL); INSERT INTO orders VALUES (1, 10.0);")
+    wc.commit()
+    wc.close()
+    install_sqlite_cdc_triggers(src_db, "orders", ["id"], ["id", "amt"])
+
+    pipe = TenantPipeline("t_b29", settings=PlatformSettings(storage_root=tmp_path / "storage"))
+    conn = create_connector(ConnectionConfig(
+        connection_id="b29", tenant_id="t_b29", name="B29", dialect="sqlite",
+        database_name=str(src_db), read_only=True,
+    ))
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        pipe.run_initial_load(conn, cdc_connector=cdc)
+        # Emit 101 fake single-row batches (default cap = 100)
+        call_n = {"i": 0}
+
+        def _infinite_extract(tbl, from_position, batch_size=5000):
+            call_n["i"] += 1
+            n = call_n["i"]
+            ev = CDCEvent(
+                event_id=make_event_id(
+                    tenant_id="t_b29", connection_id="b29", table_id="b29::main.orders",
+                    source_position=str(n), operation="INSERT", primary_key={"id": 100 + n},
+                ),
+                tenant_id="t_b29", database_id=str(src_db), connection_id="b29",
+                table_name="orders", table_id="b29::main.orders",
+                primary_key={"id": 100 + n}, operation="INSERT",
+                after_image={"id": 100 + n, "amt": float(n)},
+                source_position=str(n), event_timestamp="2026-01-01T00:00:00Z",
+            )
+            return CDCBatchFetch(
+                events=[ev], start_position=from_position or "0", end_position=str(n), has_more=(n <= 101),
+            )
+
+        cdc.extract_changes = _infinite_extract  # type: ignore[method-assign]
+        res = pipe.run_cdc_sync(conn, cdc, batch_size=1)
+        assert call_n["i"] == 100
+        assert res["has_backlog"] is True
+        assert res["backlog_tables"] == ["orders"]
+        assert any(a["action"] == "cdc_sync_backlog" and a["status"] == "PARTIAL" for a in pipe.audit.recent(limit=20))
+    finally:
+        conn.close()

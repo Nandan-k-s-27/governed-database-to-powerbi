@@ -218,7 +218,10 @@ class TenantPipeline:
         tables: list[DiscoveredTable] | None = None,
         batch_size: int = 5_000,
         soft_delete_facts: bool = True,
+        max_batches_per_table: int = 100,
     ) -> dict[str, Any]:
+        if max_batches_per_table < 1:
+            raise ValueError("max_batches_per_table must be >= 1.")
         run_id = f"run_cdc_{uuid.uuid4().hex[:10]}"
         discovered = tables or SchemaDiscoveryService().discover(connector)
         proc = CDCEventProcessor(
@@ -238,6 +241,7 @@ class TenantPipeline:
         pending_batches: list[tuple[DiscoveredTable, Any, str | None, list[Any]]] = []
         suspended_tables: list[str] = []
         resnapshot_tables: list[str] = []
+        backlog_tables: list[str] = []
         failed_tables: dict[str, str] = {}
         event_counts = {"received": 0, "unique": 0, "duplicates": 0, "inserts": 0, "updates": 0, "deletes": 0}
         wh_res: IncrementalTransformResult | None = None
@@ -260,9 +264,8 @@ class TenantPipeline:
                 tbl_pending_start = len(pending_batches)
                 tbl_counts_snapshot = dict(event_counts)
                 seen_event_ids: set[str] = set()
-                max_loops = 100
                 try:
-                    for _ in range(max_loops):
+                    for _ in range(max_batches_per_table):
                         batch_prev_pos = cur_pos
                         res = proc.poll_and_land(
                             tbl,
@@ -398,6 +401,13 @@ class TenantPipeline:
                         cur_pos = res.end_position
                         if not res.has_more:
                             break
+                    else:
+                        backlog_tables.append(tbl.table_name)
+                        self.audit.log(
+                            actor="pipeline_cdc", role="DATA_ENGINEER", layer="cdc",
+                            action="cdc_sync_backlog", resource=table_id, status="PARTIAL",
+                            details={"max_batches_per_table": max_batches_per_table, "position": cur_pos},
+                        )
                 except Exception as tbl_exc:
                     for _, pf_res, _, _ in pending_batches[tbl_pending_start:]:
                         self.batches.fail_batch(
@@ -521,6 +531,8 @@ class TenantPipeline:
             "suspended_tables": suspended_tables,
             "resnapshot_tables": resnapshot_tables,
             "failed_tables": failed_tables,
+            "has_backlog": bool(backlog_tables),
+            "backlog_tables": backlog_tables,
             "warehouse_update": wh_res.model_dump() if wh_res else None,
         }
 
