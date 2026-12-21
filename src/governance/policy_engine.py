@@ -132,15 +132,18 @@ class GovernanceService:
         # Fetch previous stored classifications & actions to catch upgrades AND forbid downgrades
         prev_cls: dict[str, str] = {}
         prev_act: dict[str, str] = {}
+        effective_keys: set[str] = set(primary_keys or set())
         if self.registry is not None:
             for c in self.registry.get_columns(table_id):
                 prev_cls[c["column_name"]] = c["classification"]
                 prev_act[c["column_name"]] = c["policy_action"]
+                if c.get("is_primary_key") or c.get("is_foreign_key"):
+                    effective_keys.add(c["column_name"])
 
         report: ClassificationReport = self.classifier.classify_rows(
             table_id,
             rows,
-            primary_keys=primary_keys,
+            primary_keys=effective_keys,
             previous_classifications=prev_cls if (is_cdc_update or prev_cls) else None,
             previous_actions=prev_act if prev_act else None,
         )
@@ -169,8 +172,10 @@ class GovernanceService:
             if cc.pii_entities:
                 pii_count += 1
             if not RBACPolicy.can_read_raw_classification(ctx.role, cc.classification):
-                # Enforce stricter protection for AI_AGENT and low-clearance roles
-                if cc.policy_action == "DROP" or cc.classification in ("RESTRICTED", "PCI", "PHI"):
+                # Sensitive PK/FK columns must tokenize deterministically so joins remain intact
+                if col_name in effective_keys:
+                    col_actions[col_name] = "TOKENIZE"
+                elif cc.policy_action == "DROP" or cc.classification in ("RESTRICTED", "PCI", "PHI"):
                     col_actions[col_name] = "DROP" if ctx.role == "AI_AGENT" or cc.policy_action == "DROP" else "TOKENIZE"
                 elif cc.policy_action == "TOKENIZE":
                     col_actions[col_name] = "TOKENIZE"
@@ -209,7 +214,7 @@ class GovernanceService:
                     row_touched = True
                     continue
                 elif act == "TOKENIZE":
-                    new_row[col] = self.masker.tokenize_value(val, prefix=col[:3].lower() or "tok")
+                    new_row[col] = self.masker.tokenize_value(val, prefix="tok")
                     row_touched = True
                 elif act == "MASK":
                     new_row[col] = self.masker.mask_value(val, entity_hint=col)
@@ -264,17 +269,19 @@ class GovernanceService:
         if not events:
             return [], False, []
 
-        # Combine images to detect any newly appearing sensitive values in incoming CDC delta
+        # Combine images and primary_key dicts so even minimal DELETE events (before_image=None) are governed
         sample_rows: list[dict[str, Any]] = []
         for e in events:
-            if e.before_image:
+            if e.before_image is not None:
                 sample_rows.append(e.before_image)
-            if e.after_image:
+            if e.after_image is not None:
                 sample_rows.append(e.after_image)
+            if e.primary_key:
+                sample_rows.append(e.primary_key)
 
         table_id = events[0].table_id
         table_name = events[0].table_name
-        # Transform without row filtering so before/after image indices remain strictly 1-to-1
+        # Transform without row filtering so before/after/primary_key indices remain strictly 1-to-1
         gov_ctx = ctx.model_copy(update={"row_filter": {}}) if ctx.row_filter else ctx
         gov_res = self.enforce_and_transform(
             gov_ctx,
@@ -297,7 +304,18 @@ class GovernanceService:
             new_after = gov_res.rows[idx] if e.after_image is not None else None
             if e.after_image is not None:
                 idx += 1
-            governed.append(e.model_copy(update={"before_image": new_before, "after_image": new_after}))
+            new_pk = gov_res.rows[idx] if e.primary_key else e.primary_key
+            if e.primary_key:
+                idx += 1
+            governed.append(
+                e.model_copy(
+                    update={
+                        "primary_key": new_pk,
+                        "before_image": new_before,
+                        "after_image": new_after,
+                    }
+                )
+            )
 
         return governed, gov_res.suspended_for_review, gov_res.upgraded_columns
 

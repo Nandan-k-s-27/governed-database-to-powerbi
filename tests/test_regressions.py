@@ -757,3 +757,158 @@ def test_bug7_pk_change_update_deletes_old_key_and_inserts_new_key_all_connector
     assert m_res.inserts_applied == 1
     df_m = merge.reader.read_directory_polars(merge.paths.processed_table_dir("cust"))
     assert df_m.filter(~pl.col("_is_deleted"))["id"].to_list() == [2]
+
+
+# --- Bug 8: PII primary key tokenized in rows but raw in event.primary_key / FK prefix mismatch ---
+
+
+def test_bug8_pii_primary_key_and_foreign_key_tokenized_consistently_on_cdc(
+    tmp_path: Path,
+) -> None:
+    src_db = tmp_path / "pii_pk.db"
+    c = sqlite3.connect(str(src_db))
+    c.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE customers (
+            email TEXT PRIMARY KEY,
+            city TEXT NOT NULL,
+            phone TEXT
+        );
+        CREATE TABLE orders (
+            order_id INTEGER PRIMARY KEY,
+            customer_email TEXT NOT NULL,
+            order_date TEXT NOT NULL,
+            total_amount REAL NOT NULL,
+            FOREIGN KEY (customer_email) REFERENCES customers(email)
+        );
+        INSERT INTO customers VALUES ('alice@example.com', 'Bengaluru', '9876543210');
+        INSERT INTO orders VALUES (1, 'alice@example.com', '2026-01-10', 100.0);
+        """
+    )
+    c.commit()
+    c.close()
+    install_sqlite_cdc_triggers(src_db, "customers", ["email"], ["email", "city", "phone"])
+    install_sqlite_cdc_triggers(src_db, "orders", ["order_id"], ["order_id", "customer_email", "order_date", "total_amount"])
+
+    settings = PlatformSettings(storage_root=tmp_path / "storage")
+    pipe = TenantPipeline("t_b8", settings=settings)
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="b8",
+            tenant_id="t_b8",
+            name="B8",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        pipe.run_initial_load(conn, cdc_connector=cdc)
+
+        # FK join between processed orders.customer_email and customers.email must match!
+        cust0 = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("customers")).to_dicts()
+        ord0 = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("orders")).to_dicts()
+        assert len(cust0) == 1
+        assert "alice@example.com" not in cust0[0]["email"]
+        assert ord0[0]["customer_email"] == cust0[0]["email"]
+
+        # UPDATE customer -> MUST update the existing row, NOT create a second row!
+        w = sqlite3.connect(str(src_db))
+        w.execute("UPDATE customers SET city = 'Mumbai' WHERE email = 'alice@example.com'")
+        w.commit()
+        w.close()
+
+        sync_upd = pipe.run_cdc_sync(conn, cdc)
+        assert sync_upd["events"]["updates"] == 1
+        assert sync_upd["events"]["inserts"] == 0
+        cust1 = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("customers")).to_dicts()
+        assert len(cust1) == 1
+        assert cust1[0]["city"] == "Mumbai"
+        assert cust1[0]["email"] == cust0[0]["email"]
+
+        # DELETE customer with before_image=None (minimal DELETE event) must still tokenize primary_key!
+        from src.cdc import CDCEvent, make_event_id
+        from src.governance import AccessContext
+
+        del_ev = CDCEvent(
+            event_id=make_event_id(
+                tenant_id="t_b8",
+                connection_id="b8",
+                table_id="b8::main.customers",
+                source_position="99",
+                operation="DELETE",
+                primary_key={"email": "alice@example.com"},
+            ),
+            tenant_id="t_b8",
+            database_id=str(src_db),
+            connection_id="b8",
+            table_name="customers",
+            table_id="b8::main.customers",
+            primary_key={"email": "alice@example.com"},
+            operation="DELETE",
+            before_image=None,
+            after_image=None,
+            source_position="99",
+            event_timestamp="2026-02-01T00:00:00Z",
+        )
+        eng_ctx = AccessContext(actor="p", role="DATA_ENGINEER", tenant_id="t_b8", purpose="transformation")
+        gov_evs, suspended, _ = pipe.governance.govern_cdc_events(eng_ctx, [del_ev], primary_keys={"email"})
+        assert suspended is False
+        assert gov_evs[0].primary_key["email"] == cust0[0]["email"]
+        assert "alice@example.com" not in str(gov_evs[0].primary_key)
+
+        # Merge that DELETE event -> marks the single row deleted!
+        m_res = pipe.merge.apply_cdc_events("customers", gov_evs, batch_id="del99", primary_keys=["email"], soft_delete=True)
+        assert m_res.deletes_applied == 1
+        cust2 = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("customers"))
+        assert cust2.filter(~pl.col("_is_deleted")).height == 0
+
+        # Also verify a FK column classified as RESTRICTED/MASK (e.g. phone/ssn PK+FK) is TOKENIZED, not dropped/masked
+        pipe.registry.register_discovered_table(
+            "b8",
+            next(t for t in SchemaDiscoveryService().discover(conn) if t.table_name == "customers"),
+        )
+        from src.connectors.base_connector import DiscoveredColumn, DiscoveredForeignKey, DiscoveredTable
+        pipe.registry.register_discovered_table(
+            "b8",
+            DiscoveredTable(
+                database_name="x",
+                schema_name="main",
+                table_name="phone_users",
+                columns=[
+                    DiscoveredColumn(name="phone", ordinal_position=0, data_type="TEXT", is_primary_key=True),
+                    DiscoveredColumn(name="note", ordinal_position=1, data_type="TEXT"),
+                ],
+                primary_keys=["phone"],
+            ),
+        )
+        pipe.registry.register_discovered_table(
+            "b8",
+            DiscoveredTable(
+                database_name="x",
+                schema_name="main",
+                table_name="calls",
+                columns=[
+                    DiscoveredColumn(name="call_id", ordinal_position=0, data_type="INT", is_primary_key=True),
+                    DiscoveredColumn(name="caller_phone", ordinal_position=1, data_type="TEXT", is_foreign_key=True, fk_target="main.phone_users.phone"),
+                ],
+                primary_keys=["call_id"],
+                foreign_keys=[
+                    DiscoveredForeignKey(constrained_columns=["caller_phone"], referred_schema="main", referred_table="phone_users", referred_columns=["phone"])
+                ],
+            ),
+        )
+        r_u = pipe.governance.enforce_and_transform(
+            eng_ctx, table_id="b8::main.phone_users", table_name="phone_users",
+            rows=[{"phone": "9876543210", "note": "ok"}], action="write_processed", primary_keys={"phone"},
+        )
+        r_c = pipe.governance.enforce_and_transform(
+            eng_ctx, table_id="b8::main.calls", table_name="calls",
+            rows=[{"call_id": 1, "caller_phone": "9876543210"}], action="write_processed", primary_keys={"call_id"},
+        )
+        assert r_u.rows[0]["phone"].startswith("tok_")
+        assert r_c.rows[0]["caller_phone"] == r_u.rows[0]["phone"]
+    finally:
+        conn.close()

@@ -126,8 +126,8 @@ class DataClassifier:
                         cls, sens, action = e_cls, e_sens, e_act
                         reasons.append(f"presidio:{et}({hit['score']})")
 
-        # Primary/foreign keys classified as PII should tokenize (preserve joins!) rather than drop
-        if is_key and action == "DROP":
+        # Primary/foreign keys classified as sensitive should tokenize (preserve joins!) rather than drop or mask
+        if is_key and action in ("DROP", "MASK"):
             action = "TOKENIZE"
 
         return ColumnClassification(
