@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from typing import Any
 
@@ -31,6 +32,18 @@ class TableLoadResult(BaseModel):
     files: list[str] = Field(default_factory=list)
     snapshot_position: str | None = None
     strategy: str
+
+
+def _call_position_supplier(supplier: Any, snap_conn: Any) -> str | None:
+    try:
+        sig = inspect.signature(supplier)
+    except (TypeError, ValueError):
+        return supplier()
+    if "conn" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        return supplier(conn=snap_conn)
+    return supplier()
 
 
 class FullLoadEngine:
@@ -72,7 +85,11 @@ class FullLoadEngine:
 
         with self.snapshot_mgr.open_consistent_snapshot() as snap_conn:
             # Capture source log/watermark position inside the snapshot boundary if supplied
-            snapshot_pos = position_supplier() if callable(position_supplier) else None
+            snapshot_pos = (
+                _call_position_supplier(position_supplier, snap_conn)
+                if callable(position_supplier)
+                else None
+            )
             for table in ordered:
                 res = self._load_single_table(
                     table,

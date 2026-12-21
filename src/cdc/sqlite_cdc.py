@@ -12,6 +12,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import text
+
 from src.config.control_plane import utc_now_iso
 from src.connectors.base_connector import DiscoveredTable
 from src.connectors.sqlite_connector import SQLiteConnector
@@ -133,25 +135,36 @@ class SQLiteSimulatedCDCConnector(BaseCDCConnector):
         self.db = db_connector
         self.connector_id = connector_id or f"sqlite_sim_cdc::{db_connector.config.connection_id}"
 
-    def _read_sqlite_sequence(self) -> int | None:
-        has_seq = self.db.execute_read_only(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+    def _query(
+        self, sql: str, params: dict[str, Any] | None = None, conn: Any | None = None
+    ) -> list[dict[str, Any]]:
+        if conn is not None:
+            res = conn.execute(text(sql), params or {})
+            return [dict(r._mapping) for r in res.fetchall()]
+        return self.db.execute_read_only(sql, params)
+
+    def _read_sqlite_sequence(self, conn: Any | None = None) -> int | None:
+        has_seq = self._query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
+            conn=conn,
         )
         if not has_seq:
             return None
-        seq_rows = self.db.execute_read_only(
-            "SELECT seq FROM sqlite_sequence WHERE name = '_cdc_change_log'"
+        seq_rows = self._query(
+            "SELECT seq FROM sqlite_sequence WHERE name = '_cdc_change_log'",
+            conn=conn,
         )
         if not seq_rows or seq_rows[0]["seq"] is None:
             return None
         return int(seq_rows[0]["seq"])
 
-    def capture_current_position(self) -> str:
-        rows = self.db.execute_read_only(
-            "SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM _cdc_change_log"
+    def capture_current_position(self, conn: Any | None = None) -> str:
+        rows = self._query(
+            "SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM _cdc_change_log",
+            conn=conn,
         )
         max_seq = int(rows[0]["max_seq"]) if rows else 0
-        seq_val = self._read_sqlite_sequence()
+        seq_val = self._read_sqlite_sequence(conn=conn)
         return str(max(max_seq, seq_val or 0))
 
     def check_log_retention(self, table: DiscoveredTable, last_position: str) -> bool:

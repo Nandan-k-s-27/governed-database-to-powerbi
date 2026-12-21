@@ -437,3 +437,128 @@ def test_bug5_emptied_sqlite_cdc_log_triggers_resnapshot_required(tmp_path: Path
         assert cdc.check_log_retention(tbl, "0") is False
     finally:
         conn.close()
+
+
+# --- Bug 6: SQLite consistent_snapshot gives no isolation ---
+
+
+@pytest.mark.parametrize("journal_mode", ["WAL", "DELETE"])
+def test_bug6_sqlite_consistent_snapshot_isolates_reads_and_cdc_position(
+    tmp_path: Path, journal_mode: str
+) -> None:
+    src_db = tmp_path / f"snap_{journal_mode.lower()}.db"
+    c = sqlite3.connect(str(src_db))
+    c.execute(f"PRAGMA journal_mode = {journal_mode}")
+    c.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, val TEXT)")
+    c.execute("INSERT INTO orders VALUES (1, 'a')")
+    c.commit()
+    c.close()
+    install_sqlite_cdc_triggers(src_db, "orders", ["id"], ["id", "val"])
+
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id=f"b6_{journal_mode.lower()}",
+            tenant_id=f"t_b6_{journal_mode.lower()}",
+            name="B6",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        with conn.consistent_snapshot() as snap_conn:
+            # Read table and capture CDC position inside snapshot before concurrent write
+            before_batches = list(
+                conn.iter_table_batches("main", "orders", ["id", "val"], batch_size=10, conn=snap_conn)
+            )
+            assert [r["id"] for b in before_batches for r in b] == [1]
+
+            w = sqlite3.connect(str(src_db), timeout=0.2)
+            write_committed = False
+            try:
+                w.execute("INSERT INTO orders VALUES (2, 'b')")
+                w.commit()
+                write_committed = True
+            except sqlite3.OperationalError:
+                assert journal_mode == "DELETE"
+                w.rollback()
+            finally:
+                w.close()
+
+            if journal_mode == "WAL":
+                assert write_committed is True
+
+            # Inside the snapshot, row 2 MUST NOT be visible and CDC position MUST still be "0"
+            during_batches = list(
+                conn.iter_table_batches("main", "orders", ["id", "val"], batch_size=10, conn=snap_conn)
+            )
+            assert [r["id"] for b in during_batches for r in b] == [1]
+            assert cdc.capture_current_position(conn=snap_conn) == "0"
+
+        # After closing the snapshot, writes succeed (if previously blocked) and new reads see them
+        if journal_mode == "DELETE":
+            w = sqlite3.connect(str(src_db), timeout=1.0)
+            w.execute("INSERT INTO orders VALUES (2, 'b')")
+            w.commit()
+            w.close()
+
+        after_rows = conn.execute_read_only("SELECT id FROM orders ORDER BY id")
+        assert [r["id"] for r in after_rows] == [1, 2]
+        assert cdc.capture_current_position() == "1"
+    finally:
+        conn.close()
+
+
+def test_bug6_full_load_captures_cdc_position_inside_sqlite_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_db = tmp_path / "full_snap_wal.db"
+    c = sqlite3.connect(str(src_db))
+    c.execute("PRAGMA journal_mode = WAL")
+    c.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, val TEXT)")
+    c.execute("INSERT INTO orders VALUES (1, 'a')")
+    c.commit()
+    c.close()
+    install_sqlite_cdc_triggers(src_db, "orders", ["id"], ["id", "val"])
+
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="b6_fl",
+            tenant_id="t_b6_fl",
+            name="B6FL",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        settings = PlatformSettings(storage_root=tmp_path / "storage")
+        pipe = TenantPipeline("t_b6_fl", settings=settings)
+
+        # Inject a concurrent WAL commit right after the snapshot opens, before position capture
+        orig_cap = cdc.capture_current_position
+
+        def _cap_with_concurrent_write(conn: object = None) -> str:
+            w = sqlite3.connect(str(src_db), timeout=1.0)
+            w.execute("INSERT INTO orders VALUES (2, 'b')")
+            w.commit()
+            w.close()
+            return orig_cap(conn=conn)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(cdc, "capture_current_position", _cap_with_concurrent_write)
+        pipe.run_initial_load(conn, cdc_connector=cdc)
+
+        cp = pipe.checkpoints.get(cdc.connector_id, "b6_fl::main.orders")
+        assert cp is not None
+        # Snapshot saw only row 1, so captured CDC position MUST be "0" so row 2 is picked up by CDC!
+        assert cp.last_committed_position == "0"
+        assert len(pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("orders"))) == 1
+
+        monkeypatch.setattr(cdc, "capture_current_position", orig_cap)
+        sync = pipe.run_cdc_sync(conn, cdc)
+        assert sync["events"]["inserts"] == 1
+        assert len(pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("orders"))) == 2
+    finally:
+        conn.close()

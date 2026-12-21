@@ -7,8 +7,9 @@ NOT native database log-based CDC (SQL Server CDC / Postgres WAL / MySQL binlog)
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Connection, Engine, URL
 from sqlalchemy.pool import NullPool
@@ -30,8 +31,12 @@ class SQLiteConnector(SQLAlchemyBaseConnector):
             def _creator() -> sqlite3.Connection:
                 if read_only:
                     uri = f"{db_path.as_uri()}?mode=ro"
-                    return sqlite3.connect(uri, uri=True, timeout=timeout, check_same_thread=False)
-                return sqlite3.connect(str(db_path), timeout=timeout, check_same_thread=False)
+                    return sqlite3.connect(
+                        uri, uri=True, timeout=timeout, check_same_thread=False, isolation_level=None
+                    )
+                return sqlite3.connect(
+                    str(db_path), timeout=timeout, check_same_thread=False, isolation_level=None
+                )
 
             engine = create_engine(
                 "sqlite+pysqlite://",
@@ -39,10 +44,30 @@ class SQLiteConnector(SQLAlchemyBaseConnector):
                 poolclass=NullPool,
                 future=True,
             )
+
+            @event.listens_for(engine, "begin")
+            def _do_begin(sa_conn: Connection) -> None:
+                # pysqlite skips emitting BEGIN for SELECTs; emit explicit BEGIN with isolation_level=None.
+                sa_conn.exec_driver_sql("BEGIN")
+
             if self.config.read_only:
                 event.listen(engine, "connect", self._configure_read_only_connection)
             self._engine = engine
         return self._engine
+
+    @contextmanager
+    def consistent_snapshot(self) -> Iterator[Connection]:
+        """Hold a real SQLite read transaction pinned before the first read (WAL or rollback journal)."""
+        with self.engine.connect() as conn:
+            tx = conn.begin()
+            try:
+                # Reading sqlite_master forces SQLite to acquire the WAL read mark or SHARED lock immediately.
+                conn.execute(text("SELECT name FROM sqlite_master LIMIT 1")).fetchall()
+                yield conn
+                tx.commit()
+            except Exception:
+                tx.rollback()
+                raise
 
     def _build_url(self) -> URL:
         db_path = Path(self.config.database_name).resolve()
