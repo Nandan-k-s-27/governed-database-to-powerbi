@@ -226,113 +226,181 @@ class TenantPipeline:
         )
 
         deltas_for_wh: dict[str, list[dict[str, Any]]] = {}
+        pending_batches: list[tuple[DiscoveredTable, Any, str | None, list[Any]]] = []
         suspended_tables: list[str] = []
         resnapshot_tables: list[str] = []
         event_counts = {"received": 0, "unique": 0, "duplicates": 0, "inserts": 0, "updates": 0, "deletes": 0}
+        wh_res: IncrementalTransformResult | None = None
 
-        for tbl in discovered:
-            table_id = f"{connector.config.connection_id}::{tbl.table_id}"
-            max_loops = 100
-            for _ in range(max_loops):
+        try:
+            for tbl in discovered:
+                table_id = f"{connector.config.connection_id}::{tbl.table_id}"
                 cp_before = self.checkpoints.get(cdc_connector.connector_id, table_id)
-                prev_pos = cp_before.last_committed_position if cp_before else None
+                cur_pos = cp_before.last_committed_position if cp_before else None
+                tbl_pending_start = len(pending_batches)
+                seen_event_ids: set[str] = set()
+                max_loops = 100
+                for _ in range(max_loops):
+                    batch_prev_pos = cur_pos
+                    res = proc.poll_and_land(
+                        tbl,
+                        connector.config.connection_id,
+                        batch_size=batch_size,
+                        commit_checkpoint=False,
+                        override_from_position=cur_pos,
+                    )
+                    if res.resnapshot_required:
+                        # Discard uncommitted batches for this table so checkpoint/status stay RESNAPSHOT_REQUIRED.
+                        for _, pf_res, _, _ in pending_batches[tbl_pending_start:]:
+                            self.batches.fail_batch(
+                                pf_res.batch_id,
+                                f"Aborted: source log expired for '{tbl.table_name}'",
+                                status="FAILED",
+                            )
+                        del pending_batches[tbl_pending_start:]
+                        deltas_for_wh.pop(tbl.table_name, None)
+                        resnapshot_tables.append(tbl.table_name)
+                        self.audit.log(
+                            actor="pipeline_cdc", role="DATA_ENGINEER", layer="cdc",
+                            action="resnapshot_required", resource=table_id, status="HALTED",
+                        )
+                        break
 
-                res = proc.poll_and_land(
-                    tbl, connector.config.connection_id, batch_size=batch_size, commit_checkpoint=False
+                    event_counts["received"] += res.received_count
+                    event_counts["unique"] += res.unique_count
+                    event_counts["duplicates"] += res.duplicate_count
+
+                    if not res.events:
+                        pending_batches.append((tbl, res, batch_prev_pos, []))
+                        break
+
+                    # Prevent intra-run overlap when draining multiple uncommitted batches.
+                    batch_events = [ev for ev in res.events if ev.event_id not in seen_event_ids]
+                    seen_event_ids.update(ev.event_id for ev in batch_events)
+
+                    # Validate CDC ops
+                    valid_events, bad_events = self.dq.validate_cdc_events(batch_events)
+                    for be in bad_events:
+                        self.dlq.enqueue(
+                            batch_id=res.batch_id, table_id=table_id, event_id=be.event_id,
+                            error_type="InvalidCDCEvent", error_message="Missing PK or required image",
+                            payload=be.model_dump(),
+                        )
+                    if bad_events:
+                        self.audit.log(
+                            actor="pipeline_cdc", role="DATA_ENGINEER", layer="quality",
+                            action="invalid_cdc_events_dlq", resource=table_id, status="DEAD_LETTERED",
+                            details={"count": len(bad_events), "batch_id": res.batch_id},
+                        )
+
+                    # Enforce governance on BOTH before_image and after_image of every CDC event!
+                    gov_events, suspended, upgraded = self.governance.govern_cdc_events(
+                        eng_ctx, valid_events, primary_keys=set(tbl.primary_keys)
+                    )
+                    if suspended:
+                        suspended_tables.append(tbl.table_name)
+                        self.batches.fail_batch(
+                            res.batch_id, f"Suspended: sensitivity upgrade on {upgraded}", status="FAILED"
+                        )
+                        self.audit.log(
+                            actor="pipeline_cdc", role="DATA_ENGINEER", layer="governance",
+                            action="cdc_publication_suspended", resource=table_id, status="SUSPENDED",
+                            details={"upgraded_columns": upgraded},
+                        )
+                        # Checkpoint intentionally NOT advanced!
+                        break
+
+                    if gov_events and not tbl.primary_keys:
+                        self.batches.fail_batch(
+                            res.batch_id,
+                            f"Incremental merge for '{tbl.table_name}' requires primary_keys.",
+                            status="FAILED",
+                        )
+                        raise ValueError(
+                            f"Incremental merge for '{tbl.table_name}' requires primary_keys."
+                        )
+
+                    # Build minimal delta rows for incremental star-schema update
+                    delta_rows = deltas_for_wh.setdefault(tbl.table_name, [])
+                    for ev in gov_events:
+                        if ev.operation == "DELETE":
+                            row = dict(ev.before_image or ev.primary_key)
+                            row["_is_deleted"] = True
+                        else:
+                            row = dict(ev.after_image or {})
+                            row["_is_deleted"] = False
+                        row["_cdc_event_ts"] = ev.event_timestamp
+                        row["_cdc_pos"] = ev.source_position
+                        delta_rows.append(row)
+
+                    pending_batches.append((tbl, res, batch_prev_pos, gov_events))
+                    cur_pos = res.end_position
+                    if not res.has_more:
+                        break
+
+            # Publish warehouse BEFORE merging Silver / committing CDC checkpoints so failures leave
+            # Silver, warehouse, processed_events, and checkpoints clean for idempotent retry.
+            if deltas_for_wh and self._spec_path.exists():
+                spec = self.load_star_schema_spec()
+                wh_res = self.warehouse.apply_source_deltas(
+                    spec, deltas_for_wh, full_rebuild=False, soft_delete_facts=soft_delete_facts
                 )
-                if res.resnapshot_required:
-                    resnapshot_tables.append(tbl.table_name)
-                    self.audit.log(
-                        actor="pipeline_cdc", role="DATA_ENGINEER", layer="cdc",
-                        action="resnapshot_required", resource=table_id, status="HALTED",
-                    )
-                    break
 
-                event_counts["received"] += res.received_count
-                event_counts["unique"] += res.unique_count
-                event_counts["duplicates"] += res.duplicate_count
-
-                if not res.events:
-                    proc.finalize_batch(
-                        result=res, connection_id=connector.config.connection_id,
-                        expected_previous_position=prev_pos,
-                    )
-                    break
-
-                # Validate CDC ops
-                valid_events, bad_events = self.dq.validate_cdc_events(res.events)
-                for be in bad_events:
-                    self.dlq.enqueue(
-                        batch_id=res.batch_id, table_id=table_id, event_id=be.event_id,
-                        error_type="InvalidCDCEvent", error_message="Missing PK or required image",
-                        payload=be.model_dump(),
-                    )
-                if bad_events:
-                    self.audit.log(
-                        actor="pipeline_cdc", role="DATA_ENGINEER", layer="quality",
-                        action="invalid_cdc_events_dlq", resource=table_id, status="DEAD_LETTERED",
-                        details={"count": len(bad_events), "batch_id": res.batch_id},
-                    )
-
-                # Enforce governance on BOTH before_image and after_image of every CDC event!
-                gov_events, suspended, upgraded = self.governance.govern_cdc_events(
-                    eng_ctx, valid_events, primary_keys=set(tbl.primary_keys)
-                )
-                if suspended:
-                    suspended_tables.append(tbl.table_name)
-                    self.batches.fail_batch(
-                        res.batch_id, f"Suspended: sensitivity upgrade on {upgraded}", status="FAILED"
-                    )
-                    self.audit.log(
-                        actor="pipeline_cdc", role="DATA_ENGINEER", layer="governance",
-                        action="cdc_publication_suspended", resource=table_id, status="SUSPENDED",
-                        details={"upgraded_columns": upgraded},
-                    )
-                    # Checkpoint intentionally NOT advanced!
-                    break
-
+            pending_lineage: list[tuple[Any, str | None, dict[str, Any] | None]] = []
+            for pf_tbl, pf_res, pf_prev_pos, gov_events in pending_batches:
+                if not pf_res.events:
+                    pending_lineage.append((pf_res, pf_prev_pos, None))
+                    continue
+                table_id = f"{connector.config.connection_id}::{pf_tbl.table_id}"
                 merge_res = self.merge.apply_cdc_events(
-                    tbl.table_name, gov_events, batch_id=res.batch_id,
-                    primary_keys=tbl.primary_keys, soft_delete=True,
+                    pf_tbl.table_name, gov_events, batch_id=pf_res.batch_id,
+                    primary_keys=pf_tbl.primary_keys, soft_delete=True,
                     position_sort_key=cdc_connector.position_sort_key,
                 )
-                proc.finalize_batch(
-                    result=res, connection_id=connector.config.connection_id,
-                    expected_previous_position=prev_pos,
-                )
-
                 event_counts["inserts"] += merge_res.inserts_applied
                 event_counts["updates"] += merge_res.updates_applied
                 event_counts["deletes"] += merge_res.deletes_applied
-
-                # Build minimal delta rows for incremental star-schema update
-                delta_rows = deltas_for_wh.setdefault(tbl.table_name, [])
-                for ev in gov_events:
-                    if ev.operation == "DELETE":
-                        row = dict(ev.before_image or ev.primary_key)
-                        row["_is_deleted"] = True
-                    else:
-                        row = dict(ev.after_image or {})
-                        row["_is_deleted"] = False
-                    row["_cdc_event_ts"] = ev.event_timestamp
-                    row["_cdc_pos"] = ev.source_position
-                    delta_rows.append(row)
-
-                self.lineage.record(
-                    run_id=run_id, source_ref=f"cdc:{table_id}",
-                    target_ref=f"processed:{tbl.table_name}", operation="CDC_INCREMENTAL_MERGE",
-                    metadata={"batch_id": res.batch_id, "inserts": merge_res.inserts_applied,
-                              "updates": merge_res.updates_applied, "deletes": merge_res.deletes_applied},
+                pending_lineage.append(
+                    (
+                        pf_res,
+                        pf_prev_pos,
+                        {
+                            "source_ref": f"cdc:{table_id}",
+                            "target_ref": f"processed:{pf_tbl.table_name}",
+                            "metadata": {
+                                "batch_id": pf_res.batch_id,
+                                "inserts": merge_res.inserts_applied,
+                                "updates": merge_res.updates_applied,
+                                "deletes": merge_res.deletes_applied,
+                            },
+                        },
+                    )
                 )
-                if not res.has_more:
-                    break
+        except Exception as exc:
+            for _, pf_res, _, _ in pending_batches:
+                self.batches.fail_batch(
+                    pf_res.batch_id,
+                    f"CDC sync failed before checkpoint commit: {type(exc).__name__}: {exc}",
+                    status="FAILED",
+                )
+            raise
 
-        wh_res: IncrementalTransformResult | None = None
-        if deltas_for_wh and self._spec_path.exists():
-            spec = self.load_star_schema_spec()
-            wh_res = self.warehouse.apply_source_deltas(
-                spec, deltas_for_wh, full_rebuild=False, soft_delete_facts=soft_delete_facts
+        for pf_res, pf_prev_pos, lineage_meta in pending_lineage:
+            proc.finalize_batch(
+                result=pf_res,
+                connection_id=connector.config.connection_id,
+                expected_previous_position=pf_prev_pos,
             )
+            if lineage_meta is not None:
+                self.lineage.record(
+                    run_id=run_id,
+                    source_ref=lineage_meta["source_ref"],
+                    target_ref=lineage_meta["target_ref"],
+                    operation="CDC_INCREMENTAL_MERGE",
+                    metadata=lineage_meta["metadata"],
+                )
+
+        if wh_res is not None:
             self.lineage.record(
                 run_id=run_id, source_ref=f"processed:{sorted(deltas_for_wh)}",
                 target_ref=f"analytics:v{wh_res.snapshot.version}", operation="INCREMENTAL_STAR_SCHEMA",

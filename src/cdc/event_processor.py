@@ -75,6 +75,7 @@ class CDCEventProcessor:
         commit_checkpoint: bool = True,
         override_events: list[CDCEvent] | None = None,
         override_end_position: str | None = None,
+        override_from_position: str | None = None,
     ) -> CDCProcessResult:
         """Fetch incremental changes, land raw Parquet (encrypted payloads), dedup & order.
 
@@ -84,7 +85,11 @@ class CDCEventProcessor:
         """
         table_id = f"{connection_id}::{table.table_id}"
         cp = self.checkpoints.get(self.cdc.connector_id, table_id)
-        from_pos = cp.last_committed_position if cp else None
+        from_pos = (
+            override_from_position
+            if override_from_position is not None
+            else (cp.last_committed_position if cp else None)
+        )
         batch_id = f"cdc_{table.table_name}_{uuid.uuid4().hex[:10]}"
 
         has_more = False
