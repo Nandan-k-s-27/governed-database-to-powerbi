@@ -5,12 +5,14 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import polars as pl
 import pytest
 
 from src.cdc import SQLiteSimulatedCDCConnector, install_sqlite_cdc_triggers
 from src.config import PlatformSettings
 from src.connectors import ConnectionConfig, create_connector
 from src.metadata import SchemaDiscoveryService
+from src.modeling import FactGenerator, FactSpec
 from src.pipeline import TenantPipeline
 
 
@@ -252,3 +254,106 @@ def test_bug3_warehouse_failure_does_not_commit_checkpoint_and_retry_updates_war
         assert sync_res2["events"]["received"] == 0
     finally:
         conn.close()
+
+
+# --- Bug 4: Keyless fact replaced by delta on incremental update ---
+
+
+def test_bug4_keyless_fact_appends_safely_without_duplicating_on_replay() -> None:
+    fg = FactGenerator()
+    fact_spec = FactSpec(
+        name="FactMetric",
+        source_table="metrics",
+        grain_description="one row per event",
+        natural_keys=[],
+        numeric_columns=["value"],
+    )
+
+    # Initial batch with two rows including identical amounts
+    init_df, _, _, _ = fg.apply_fact_delta(
+        fact_spec,
+        pl.DataFrame(),
+        [
+            {"value": 1, "_cdc_pos": "1", "_cdc_event_ts": "2026-01-01T00:00:00Z"},
+            {"value": 2, "_cdc_pos": "2", "_cdc_event_ts": "2026-01-01T00:00:01Z"},
+        ],
+        dim_specs={},
+        dim_frames={},
+    )
+    assert sorted(init_df["value"].to_list()) == [1, 2]
+
+    # Incremental delta [3] must preserve [1, 2] -> [1, 2, 3]
+    delta = [{"value": 3, "_cdc_pos": "3", "_cdc_event_ts": "2026-01-01T00:00:02Z"}]
+    after_df, _, stats1, _ = fg.apply_fact_delta(
+        fact_spec, init_df, delta, dim_specs={}, dim_frames={}
+    )
+    assert sorted(after_df["value"].to_list()) == [1, 2, 3]
+    assert stats1.inserts == 1
+
+    # Replaying the same delta [3] must NOT duplicate it
+    replay_df, _, stats_rep, _ = fg.apply_fact_delta(
+        fact_spec, after_df, delta, dim_specs={}, dim_frames={}
+    )
+    assert sorted(replay_df["value"].to_list()) == [1, 2, 3]
+    assert stats_rep.inserts == 0
+
+    # A new event with the same measure value but a newer _cdc_pos MUST be appended
+    dup_val_new_pos = [{"value": 3, "_cdc_pos": "4", "_cdc_event_ts": "2026-01-01T00:00:03Z"}]
+    appended_df, _, stats_new, _ = fg.apply_fact_delta(
+        fact_spec, replay_df, dup_val_new_pos, dim_specs={}, dim_frames={}
+    )
+    assert sorted(appended_df["value"].to_list()) == [1, 2, 3, 3]
+    assert stats_new.inserts == 1
+
+    # Replaying that new event is also idempotent
+    replay2_df, _, stats_rep2, _ = fg.apply_fact_delta(
+        fact_spec, appended_df, dup_val_new_pos, dim_specs={}, dim_frames={}
+    )
+    assert sorted(replay2_df["value"].to_list()) == [1, 2, 3, 3]
+    assert stats_rep2.inserts == 0
+
+    # Also test keyless fact rows without _cdc_pos (legacy frames / direct calls)
+    legacy_existing = pl.DataFrame({"value": [1, 2], "_is_deleted": [False, False]})
+    inc_no_pos = [{"value": 3}]
+    leg1, _, _, _ = fg.apply_fact_delta(
+        fact_spec, legacy_existing, inc_no_pos, dim_specs={}, dim_frames={}
+    )
+    assert sorted(leg1["value"].to_list()) == [1, 2, 3]
+    leg_replay, _, leg_stats, _ = fg.apply_fact_delta(
+        fact_spec, leg1, inc_no_pos, dim_specs={}, dim_frames={}
+    )
+    assert sorted(leg_replay["value"].to_list()) == [1, 2, 3]
+    assert leg_stats.inserts == 0
+
+    # Initial batch containing two truly identical rows keeps both rows
+    same_init, _, _, _ = fg.apply_fact_delta(
+        fact_spec,
+        pl.DataFrame(),
+        [{"value": 10}, {"value": 10}],
+        dim_specs={},
+        dim_frames={},
+    )
+    assert same_init["value"].to_list() == [10, 10]
+    same_replay, _, same_rep_stats, _ = fg.apply_fact_delta(
+        fact_spec,
+        same_init,
+        [{"value": 10}, {"value": 10}],
+        dim_specs={},
+        dim_frames={},
+    )
+    assert same_replay["value"].to_list() == [10, 10]
+    assert same_rep_stats.inserts == 0
+
+    # Soft delete on a keyless fact marks matching row deleted without dropping others
+    del_ev = [{"value": 2, "_is_deleted": True, "_cdc_pos": "5", "_cdc_event_ts": "2026-01-01T00:00:04Z"}]
+    after_del, _, del_stats, _ = fg.apply_fact_delta(
+        fact_spec, replay2_df, del_ev, dim_specs={}, dim_frames={}, soft_delete=True
+    )
+    assert del_stats.deletes == 1
+    assert sorted(after_del.filter(~pl.col("_is_deleted"))["value"].to_list()) == [1, 3, 3]
+    # Replay of the same delete is idempotent
+    del_replay, _, del_rep_stats, _ = fg.apply_fact_delta(
+        fact_spec, after_del, del_ev, dim_specs={}, dim_frames={}, soft_delete=True
+    )
+    assert del_rep_stats.deletes == 0
+    assert sorted(del_replay.filter(~pl.col("_is_deleted"))["value"].to_list()) == [1, 3, 3]
