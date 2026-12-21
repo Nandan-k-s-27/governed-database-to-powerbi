@@ -1893,3 +1893,56 @@ def test_bug20_postgres_slot_advance_after_commit_and_rejects_unparseable_rows(t
         assert pipe.checkpoints.get(pg_cdc.connector_id, "b20s::main.items").last_committed_position == "0/3000"
     finally:
         sconn.close()
+
+
+# --- Bug 21: SQL Server event_id uses batch-relative sequence_number ---
+
+
+def test_bug21_sqlserver_event_id_independent_of_batch_position() -> None:
+    from src.cdc.sqlserver_cdc import SQLServerCDCConnector
+    from src.connectors import SQLServerConnector
+    from src.connectors.base_connector import CDCCapability, DiscoveredColumn, DiscoveredTable
+
+    ss_db = SQLServerConnector(
+        ConnectionConfig(connection_id="ss21", tenant_id="t_b21", name="ss", dialect="sqlserver", database_name="db")
+    )
+    ss = SQLServerCDCConnector(ss_db)
+    tbl = DiscoveredTable(
+        database_name="db", schema_name="dbo", table_name="orders",
+        columns=[
+            DiscoveredColumn(name="id", ordinal_position=0, data_type="INT", is_primary_key=True),
+            DiscoveredColumn(name="city", ordinal_position=1, data_type="VARCHAR(50)"),
+        ],
+        primary_keys=["id"],
+        cdc_capability=CDCCapability(mechanism="sqlserver_cdc", is_native_log_cdc=True, enabled=True, details={"capture_instance": "dbo_orders"}),
+    )
+    row_a = {"__$operation": 2, "__$start_lsn": b"\x00\x01", "__$seqval": b"\x00\x01", "id": 1, "city": "LA"}
+    row_b = {"__$operation": 2, "__$start_lsn": b"\x00\x02", "__$seqval": b"\x00\x02", "id": 2, "city": "NYC"}
+    row_pk_b = {"__$operation": 3, "__$start_lsn": b"\x00\x03", "__$seqval": b"\x00\x03", "id": 2, "city": "NYC"}
+    row_pk_a = {"__$operation": 4, "__$start_lsn": b"\x00\x03", "__$seqval": b"\x00\x03", "id": 9, "city": "BOS"}
+
+    evs_full = ss._convert_cdc_rows(tbl, [row_a, row_b, row_pk_b, row_pk_a])
+    evs_later = ss._convert_cdc_rows(tbl, [row_b, row_pk_b, row_pk_a])
+    assert evs_full[1].event_id == evs_later[0].event_id
+    # PK-change split events must also stay deterministic across batch offsets!
+    assert evs_full[2].event_id == evs_later[1].event_id
+    assert evs_full[3].event_id == evs_later[2].event_id
+
+    # Change Tracking path: same row at different batch index produces identical event_id
+    ct_tbl = tbl.model_copy(update={"cdc_capability": CDCCapability(mechanism="sqlserver_change_tracking", is_native_log_cdc=False, enabled=True)})
+    ct_r1 = {"SYS_CHANGE_VERSION": 5, "SYS_CHANGE_OPERATION": "I", "__pk_id": 1, "id": 1, "city": "LA"}
+    ct_r2 = {"SYS_CHANGE_VERSION": 5, "SYS_CHANGE_OPERATION": "U", "__pk_id": 2, "id": 2, "city": "NYC"}
+    ct_rows = [ct_r1, ct_r2]
+
+    def _ct_exec(sql, params=None):
+        if "CHANGE_TRACKING_CURRENT_VERSION" in sql:
+            return [{"cur_ver": 5}]
+        if "CHANGE_TRACKING_MIN_VALID_VERSION" in sql:
+            return [{"min_ver": 1}]
+        return ct_rows
+
+    ss_db.execute_read_only = _ct_exec  # type: ignore[method-assign]
+    ct_full = ss._extract_change_tracking(ct_tbl, "4", batch_size=10)
+    ct_rows = [ct_r2]
+    ct_later = ss._extract_change_tracking(ct_tbl, "4", batch_size=10)
+    assert ct_full.events[1].event_id == ct_later.events[0].event_id

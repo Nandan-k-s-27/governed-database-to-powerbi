@@ -126,7 +126,6 @@ class SQLServerCDCConnector(BaseCDCConnector):
         table_id = f"{self.db.config.connection_id}::{table.table_id}"
         events: list[CDCEvent] = []
         pending_before: dict[str, dict[str, Any]] = {}
-        seq = 0
 
         for row in rows:
             op_code = int(row["__$operation"])
@@ -142,7 +141,6 @@ class SQLServerCDCConnector(BaseCDCConnector):
                 pending_before[seqval] = payload
                 continue
 
-            seq += 1
             if op_name == "UPDATE_AFTER":
                 before = pending_before.pop(seqval, None)
                 op: CDCOperation = "UPDATE"
@@ -160,7 +158,7 @@ class SQLServerCDCConnector(BaseCDCConnector):
                         table_id=table_id,
                         source_position=lsn,
                         source_tx_id=seqval,
-                        sequence_number=seq,
+                        sequence_number=0,
                         operation=op,
                         primary_key=pk,
                     ),
@@ -176,7 +174,7 @@ class SQLServerCDCConnector(BaseCDCConnector):
                     source_tx_id=seqval,
                     source_position=lsn,
                     event_timestamp=utc_now_iso(),
-                    sequence_number=seq,
+                    sequence_number=0,
                 )
             )
         return expand_pk_change_events(events, table.primary_keys)
@@ -213,7 +211,7 @@ class SQLServerCDCConnector(BaseCDCConnector):
         )
         events: list[CDCEvent] = []
         op_map: dict[str, CDCOperation] = {"I": "INSERT", "U": "UPDATE", "D": "DELETE"}
-        for idx, r in enumerate(rows, start=1):
+        for r in rows:
             op = op_map.get(str(r["SYS_CHANGE_OPERATION"]).upper(), "UPDATE")
             pos = str(r["SYS_CHANGE_VERSION"])
             pk = {k: r.get(f"__pk_{k}") for k in table.primary_keys}
@@ -225,7 +223,7 @@ class SQLServerCDCConnector(BaseCDCConnector):
                         connection_id=self.db.config.connection_id,
                         table_id=table_id,
                         source_position=pos,
-                        sequence_number=idx,
+                        sequence_number=0,
                         operation=op,
                         primary_key=pk,
                     ),
@@ -240,7 +238,7 @@ class SQLServerCDCConnector(BaseCDCConnector):
                     after_image=after,
                     source_position=pos,
                     event_timestamp=utc_now_iso(),
-                    sequence_number=idx,
+                    sequence_number=0,
                 )
             )
         end_pos = events[-1].source_position if events else cur_ver
