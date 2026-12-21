@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from src.cdc import SQLiteSimulatedCDCConnector, install_sqlite_cdc_triggers
 from src.config import PlatformSettings
 from src.connectors import ConnectionConfig, create_connector
+from src.metadata import SchemaDiscoveryService
 from src.pipeline import TenantPipeline
 
 
@@ -117,5 +119,64 @@ def test_bug1_full_load_fails_reconciliation_if_extracted_count_mismatches_sourc
         pipe = TenantPipeline("t_b1_mm", settings=settings)
         with pytest.raises(RuntimeError, match="Snapshot mismatch"):
             pipe.run_initial_load(conn, batch_size=1)
+    finally:
+        conn.close()
+
+
+# --- Bug 2: SQLite CDC triggers with BLOB columns ---
+
+
+def test_bug2_sqlite_cdc_triggers_handle_blob_columns_without_breaking_source_writes(
+    tmp_path: Path,
+) -> None:
+    src_db = tmp_path / "blobs.db"
+    c = sqlite3.connect(str(src_db))
+    c.execute(
+        "CREATE TABLE assets (id INTEGER PRIMARY KEY, payload BLOB, empty_blob BLOB, note TEXT)"
+    )
+    c.execute(
+        "INSERT INTO assets VALUES (1, ?, ?, ?)",
+        (b"\x01\x02\x03", b"", '{"__blob_hex__":"00"}'),
+    )
+    c.commit()
+    c.close()
+
+    install_sqlite_cdc_triggers(src_db, "assets", ["id"], ["id", "payload", "empty_blob", "note"])
+
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="blobs",
+            tenant_id="t_b2",
+            name="Blobs",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        # Source INSERT, UPDATE, and DELETE with BLOB values must all succeed
+        w = sqlite3.connect(str(src_db))
+        w.execute(
+            "INSERT INTO assets VALUES (2, ?, ?, ?)",
+            (b"\xde\xad\xbe\xef", b"", '{"__blob_hex__":"FF"}'),
+        )
+        w.execute("UPDATE assets SET payload = ? WHERE id = 2", (b"\xca\xfe",))
+        w.execute("DELETE FROM assets WHERE id = 1")
+        w.commit()
+        w.close()
+
+        tbl = next(t for t in SchemaDiscoveryService().discover(conn) if t.table_name == "assets")
+        batch = cdc.extract_changes(tbl, from_position="0")
+        assert [e.operation for e in batch.events] == ["INSERT", "UPDATE", "DELETE"]
+        ins, upd, dele = batch.events
+        assert ins.after_image is not None
+        assert ins.after_image["payload"] == b"\xde\xad\xbe\xef"
+        assert ins.after_image["empty_blob"] == b""
+        # Literal JSON text matching the sentinel shape must NOT be decoded as bytes
+        assert ins.after_image["note"] == '{"__blob_hex__":"FF"}'
+        assert upd.before_image is not None and upd.before_image["payload"] == b"\xde\xad\xbe\xef"
+        assert upd.after_image is not None and upd.after_image["payload"] == b"\xca\xfe"
+        assert dele.before_image is not None and dele.before_image["payload"] == b"\x01\x02\x03"
     finally:
         conn.close()

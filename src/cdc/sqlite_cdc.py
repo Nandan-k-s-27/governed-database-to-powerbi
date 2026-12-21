@@ -33,6 +33,25 @@ def _check_ident(name: str) -> str:
     return name
 
 
+def _decode_json_object(raw: str | None) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    obj = json.loads(raw)
+    if not isinstance(obj, dict):
+        return obj
+    return {
+        k: (
+            bytes.fromhex(v["__blob_hex__"])
+            if isinstance(v, dict)
+            and len(v) == 1
+            and "__blob_hex__" in v
+            and isinstance(v["__blob_hex__"], str)
+            else v
+        )
+        for k, v in obj.items()
+    }
+
+
 def install_sqlite_cdc_triggers(
     db_path: Path,
     table_name: str,
@@ -61,7 +80,13 @@ def install_sqlite_cdc_triggers(
         )
 
         def _json_obj(prefix: str, cols: list[str]) -> str:
-            pairs = ", ".join(f"'{c}', {prefix}.\"{c}\"" for c in cols)
+            # SQLite json_object rejects BLOB values; wrap runtime BLOBs unambiguously as hex.
+            pairs = ", ".join(
+                f"'{c}', CASE WHEN typeof({prefix}.\"{c}\") = 'blob' "
+                f"THEN json_object('__blob_hex__', hex({prefix}.\"{c}\")) "
+                f"ELSE {prefix}.\"{c}\" END"
+                for c in cols
+            )
             return f"json_object({pairs})"
 
         pk_new = _json_obj("NEW", primary_keys) if primary_keys else _json_obj("NEW", columns)
@@ -156,9 +181,9 @@ class SQLiteSimulatedCDCConnector(BaseCDCConnector):
         for r in rows:
             pos = str(int(r["seq_id"]))
             op: CDCOperation = r["operation"]  # type: ignore[assignment]
-            pk = json.loads(r["pk_json"])
-            before = json.loads(r["before_json"]) if r["before_json"] is not None else None
-            after = json.loads(r["after_json"]) if r["after_json"] is not None else None
+            pk = _decode_json_object(r["pk_json"]) or {}
+            before = _decode_json_object(r["before_json"])
+            after = _decode_json_object(r["after_json"])
             events.append(
                 CDCEvent(
                     event_id=make_event_id(
