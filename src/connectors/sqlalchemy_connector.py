@@ -330,6 +330,27 @@ class SQLAlchemyBaseConnector(BaseConnector):
                 tx.rollback()
                 raise
 
+    def count_table_rows(
+        self,
+        schema_name: str,
+        table_name: str,
+        *,
+        filter_sql: str | None = None,
+        filter_params: dict[str, Any] | None = None,
+        conn: Connection | None = None,
+    ) -> int:
+        """Return exact source COUNT(*) inside the given connection/snapshot."""
+        qtable = self._qualified_table(schema_name, table_name)
+        where_sql = f" WHERE ({filter_sql})" if filter_sql else ""
+        sql = f"SELECT COUNT(*) FROM {qtable}{where_sql}"
+        params = dict(filter_params or {})
+        if conn is not None:
+            row = conn.execute(text(sql), params).fetchone()
+        else:
+            with self.engine.connect() as own_conn:
+                row = own_conn.execute(text(sql), params).fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else 0
+
     def iter_table_batches(
         self,
         schema_name: str,
@@ -348,25 +369,79 @@ class SQLAlchemyBaseConnector(BaseConnector):
         key_cols = [c for c in (order_by_columns or []) if c in columns]
 
         def _run(active_conn: Connection) -> Iterator[list[dict[str, Any]]]:
+            def _yield_offset(where_expr: str | None, order_cols: list[str] | None) -> Iterator[list[dict[str, Any]]]:
+                offset = 0
+                where_sql = f" WHERE ({where_expr})" if where_expr else ""
+                order_sql = (
+                    ", ".join(f"{self.quote_ident(c)} ASC" for c in order_cols)
+                    if order_cols
+                    else ""
+                )
+                while True:
+                    params = dict(filter_params or {})
+                    if self.config.dialect == "sqlserver":
+                        order_clause = order_sql or "(SELECT NULL)"
+                        sql = (
+                            f"SELECT {qcols} FROM {qtable}{where_sql} "
+                            f"ORDER BY {order_clause} OFFSET {int(offset)} ROWS FETCH NEXT {int(batch_size)} ROWS ONLY"
+                        )
+                    else:
+                        order_clause = f" ORDER BY {order_sql}" if order_sql else ""
+                        sql = f"SELECT {qcols} FROM {qtable}{where_sql}{order_clause} LIMIT :_batch_limit OFFSET :_batch_offset"
+                        params["_batch_limit"] = int(batch_size)
+                        params["_batch_offset"] = int(offset)
+                    rows = [dict(r._mapping) for r in active_conn.execute(text(sql), params).fetchall()]
+                    if not rows:
+                        break
+                    yield rows
+                    if len(rows) < batch_size:
+                        break
+                    offset += len(rows)
+
             if key_cols:
                 last_key: dict[str, Any] | None = dict(resume_after_key) if resume_after_key else None
+                if last_key is not None and any(last_key.get(c) is None for c in key_cols):
+                    raise ValueError(
+                        f"Cannot resume keyset pagination on '{table_name}' after a NULL key value in {key_cols}."
+                    )
+
+                null_cond = " OR ".join(f"{self.quote_ident(c)} IS NULL" for c in key_cols)
+                null_where = f"({filter_sql}) AND ({null_cond})" if filter_sql else f"({null_cond})"
+                if self.config.dialect == "sqlserver":
+                    null_sql = f"SELECT TOP (1) 1 FROM {qtable} WHERE {null_where}"
+                else:
+                    null_sql = f"SELECT 1 FROM {qtable} WHERE {null_where} LIMIT 1"
+                has_null_keys = (
+                    active_conn.execute(text(null_sql), dict(filter_params or {})).fetchone() is not None
+                )
+                if has_null_keys and last_key is not None:
+                    raise ValueError(
+                        f"Cannot resume keyset pagination on '{table_name}' while key columns {key_cols} contain NULL values."
+                    )
+
+                base_filter = filter_sql
+                if has_null_keys:
+                    non_null_cond = " AND ".join(f"{self.quote_ident(c)} IS NOT NULL" for c in key_cols)
+                    base_filter = f"({filter_sql}) AND ({non_null_cond})" if filter_sql else non_null_cond
+
                 order_clause = ", ".join(f"{self.quote_ident(c)} ASC" for c in key_cols)
+                cur_key = last_key
                 while True:
                     where_parts: list[str] = []
                     params: dict[str, Any] = dict(filter_params or {})
-                    if filter_sql:
-                        where_parts.append(f"({filter_sql})")
-                    if last_key is not None:
+                    if base_filter:
+                        where_parts.append(f"({base_filter})")
+                    if cur_key is not None:
                         # Lexicographic keyset condition supports single and composite PKs
                         or_clauses: list[str] = []
                         for i in range(len(key_cols)):
                             eq_parts = []
                             for j in range(i):
                                 pname = f"_ks_eq_{i}_{j}"
-                                params[pname] = last_key[key_cols[j]]
+                                params[pname] = cur_key[key_cols[j]]
                                 eq_parts.append(f"{self.quote_ident(key_cols[j])} = :{pname}")
                             gt_name = f"_ks_gt_{i}"
-                            params[gt_name] = last_key[key_cols[i]]
+                            params[gt_name] = cur_key[key_cols[i]]
                             eq_parts.append(f"{self.quote_ident(key_cols[i])} > :{gt_name}")
                             or_clauses.append("(" + " AND ".join(eq_parts) + ")")
                         where_parts.append("(" + " OR ".join(or_clauses) + ")")
@@ -384,29 +459,20 @@ class SQLAlchemyBaseConnector(BaseConnector):
                     yield rows
                     if len(rows) < batch_size:
                         break
-                    last_key = {k: rows[-1][k] for k in key_cols}
+                    cur_key = {k: rows[-1][k] for k in key_cols}
+
+                if has_null_keys:
+                    # Page NULL-key rows separately so `col > NULL` never drops them.
+                    # On SQLite, include remaining columns to keep OFFSET ordering deterministic across duplicate NULL keys.
+                    null_order_cols = (
+                        list(dict.fromkeys(key_cols + columns))
+                        if self.config.dialect == "sqlite"
+                        else key_cols
+                    )
+                    yield from _yield_offset(null_where, null_order_cols)
             else:
-                # Safe fallback for keyless tables: deterministic ORDER BY all? No, LIMIT/OFFSET inside snapshot
-                offset = 0
-                while True:
-                    where_sql = f" WHERE ({filter_sql})" if filter_sql else ""
-                    params = dict(filter_params or {})
-                    if self.config.dialect == "sqlserver":
-                        sql = (
-                            f"SELECT {qcols} FROM {qtable}{where_sql} "
-                            f"ORDER BY (SELECT NULL) OFFSET {int(offset)} ROWS FETCH NEXT {int(batch_size)} ROWS ONLY"
-                        )
-                    else:
-                        sql = f"SELECT {qcols} FROM {qtable}{where_sql} LIMIT :_batch_limit OFFSET :_batch_offset"
-                        params["_batch_limit"] = int(batch_size)
-                        params["_batch_offset"] = int(offset)
-                    rows = [dict(r._mapping) for r in active_conn.execute(text(sql), params).fetchall()]
-                    if not rows:
-                        break
-                    yield rows
-                    if len(rows) < batch_size:
-                        break
-                    offset += len(rows)
+                # Safe fallback for keyless tables: LIMIT/OFFSET inside snapshot
+                yield from _yield_offset(filter_sql, None)
 
         if conn is not None:
             yield from _run(conn)

@@ -156,7 +156,12 @@ class TenantPipeline:
             if dq_out.invalid_rows:
                 self.quarantine.write_quarantined(lr.table_name, lr.batch_id, dq_out.invalid_rows)
 
-            rec = Reconciler.reconcile_snapshot(lr.row_count, len(dq_out.valid_rows), len(dq_out.invalid_rows))
+            expected_source_count = (
+                lr.source_row_count if lr.source_row_count is not None else lr.row_count
+            )
+            rec = Reconciler.reconcile_snapshot(
+                expected_source_count, len(dq_out.valid_rows), len(dq_out.invalid_rows)
+            )
             if not rec.balanced:
                 raise RuntimeError(rec.message)
 

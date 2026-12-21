@@ -13,6 +13,7 @@ from src.config.settings import BatchSettings, TenantPaths
 from src.connectors.base_connector import BaseConnector, DiscoveredTable
 from src.connectors.sqlalchemy_connector import SQLAlchemyBaseConnector
 from src.metadata.metadata_registry import MetadataRegistry
+from src.quality.reconciliation import Reconciler
 from src.storage.manifests import BatchManifest, ManifestFileEntry, ManifestStore
 from src.storage.parquet_writer import ParquetWriter
 from .extraction_planner import ExtractionPlanner
@@ -25,6 +26,7 @@ class TableLoadResult(BaseModel):
     batch_id: str
     manifest_id: str
     row_count: int
+    source_row_count: int | None = None
     chunk_count: int
     files: list[str] = Field(default_factory=list)
     snapshot_position: str | None = None
@@ -165,6 +167,15 @@ class FullLoadEngine:
                 total_rows += w_res.row_count
                 total_bytes += w_res.size_bytes
 
+            source_count: int | None = None
+            if isinstance(self.connector, SQLAlchemyBaseConnector):
+                source_count = self.connector.count_table_rows(
+                    table.schema_name, table.table_name, conn=snap_conn
+                )
+                rec = Reconciler.reconcile_snapshot(source_count, total_rows, 0)
+                if not rec.balanced:
+                    raise RuntimeError(rec.message)
+
             # Write manifest even for empty tables to prove snapshot completed cleanly
             manifest_id = f"manifest_{batch_id}"
             manifest = BatchManifest(
@@ -183,6 +194,7 @@ class FullLoadEngine:
                     "snapshot_position": snapshot_position,
                     "primary_keys": table.primary_keys,
                     "columns": cols,
+                    "source_row_count": source_count,
                 },
             )
             m_path = self.manifests.write(manifest)
@@ -202,6 +214,7 @@ class FullLoadEngine:
                 batch_id=batch_id,
                 manifest_id=manifest_id,
                 row_count=total_rows,
+                source_row_count=source_count,
                 chunk_count=chunk_idx,
                 files=[e.path for e in entries],
                 snapshot_position=snapshot_position,
