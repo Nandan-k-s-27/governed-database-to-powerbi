@@ -44,6 +44,18 @@ def _parse_cdc_cursor(position: str) -> tuple[str, str | None]:
     return (lsn_to_hex(raw), None)
 
 
+def _parse_ct_cursor(position: str) -> tuple[int, dict[str, Any] | None]:
+    """Parse SQL Server Change Tracking cursor 'version' or composite 'version:{pk_json}'."""
+    raw = position.strip()
+    if ":" in raw:
+        ver_part, pk_part = raw.split(":", 1)
+        pk_obj = json.loads(pk_part.strip())
+        if not isinstance(pk_obj, dict):
+            raise ValueError(f"Invalid SQL Server CT cursor PK payload: {position!r}")
+        return (int(ver_part.strip()), pk_obj)
+    return (int(raw), None)
+
+
 class SQLServerCDCConnector(BaseCDCConnector):
     """Extracts changes using SQL Server CDC LSNs (or Change Tracking when configured)."""
 
@@ -56,9 +68,12 @@ class SQLServerCDCConnector(BaseCDCConnector):
     def position_sort_key(self, position: str) -> tuple:
         raw = position.strip()
         if ":" in raw:
-            lsn_part, seq_part = raw.split(":", 1)
+            lsn_part, right_part = raw.split(":", 1)
             lsn_clean = lsn_part.strip().lower().removeprefix("0x")
-            seq_clean = seq_part.strip().lower().removeprefix("0x")
+            right_clean = right_part.strip()
+            if right_clean.startswith("{"):
+                return (0, int(lsn_clean, 16) if lsn_clean else 0, 0, right_clean)
+            seq_clean = right_clean.lower().removeprefix("0x")
             return (0, int(lsn_clean, 16) if lsn_clean else 0, int(seq_clean, 16) if seq_clean else -1)
         cleaned = raw.lower().removeprefix("0x")
         return (0, int(cleaned, 16) if cleaned else 0, -1)
@@ -78,7 +93,9 @@ class SQLServerCDCConnector(BaseCDCConnector):
             min_ver = rows[0].get("min_ver") if rows else None
             if min_ver is None:
                 return False
-            return int(last_position) >= int(min_ver)
+            last_ver, last_pk = _parse_ct_cursor(last_position)
+            required_ver = (last_ver - 1) if (last_pk is not None and last_ver > 0) else last_ver
+            return required_ver >= int(min_ver)
 
         capture_instance = table.cdc_capability.details.get("capture_instance")
         if not capture_instance:
@@ -246,32 +263,73 @@ class SQLServerCDCConnector(BaseCDCConnector):
     ) -> CDCBatchFetch:
         ver_rows = self.db.execute_read_only("SELECT CHANGE_TRACKING_CURRENT_VERSION() AS cur_ver")
         cur_ver = str(ver_rows[0]["cur_ver"]) if ver_rows else "0"
-        if not from_position or int(cur_ver) <= int(from_position):
+        if not from_position:
             return CDCBatchFetch(events=[], start_position=cur_ver, end_position=cur_ver)
+        from_ver, from_pk = _parse_ct_cursor(from_position)
+        if from_pk is None and int(cur_ver) <= from_ver:
+            return CDCBatchFetch(events=[], start_position=cur_ver, end_position=cur_ver)
+        if from_pk is not None and int(cur_ver) < from_ver:
+            return CDCBatchFetch(events=[], start_position=from_position, end_position=from_position)
 
         if not table.primary_keys:
             raise ValueError(
                 f"SQL Server Change Tracking for '{table.table_name}' requires primary_keys."
             )
+        if from_pk is not None and not all(k in from_pk for k in table.primary_keys):
+            raise ValueError(
+                f"SQL Server Change Tracking cursor missing primary key columns for '{table.table_name}': {from_position!r}"
+            )
+
         table_id = f"{self.db.config.connection_id}::{table.table_id}"
-        qtable = f"[{table.schema_name}].[{table.table_name}]"
-        join_cond = " AND ".join(f"ct.[{pk}] = t.[{pk}]" for pk in table.primary_keys)
-        pk_select = ", ".join(f"ct.[{pk}] AS __pk_{pk}" for pk in table.primary_keys)
-        col_select = ", ".join(f"t.[{c.name}]" for c in table.columns)
+        qschema = table.schema_name.replace("]", "]]")
+        qtbl = table.table_name.replace("]", "]]")
+        qtable = f"[{qschema}].[{qtbl}]"
+        q_pks = [pk.replace("]", "]]") for pk in table.primary_keys]
+        join_cond = " AND ".join(f"ct.[{qpk}] = t.[{qpk}]" for qpk in q_pks)
+        pk_select = ", ".join(f"ct.[{qpk}] AS __pk_{qpk}" for qpk in q_pks)
+        col_select = ", ".join(f"t.[{c.name.replace(']', ']]')}]" for c in table.columns)
+        order_clause = ", ".join(["ct.SYS_CHANGE_VERSION ASC"] + [f"ct.[{qpk}] ASC" for qpk in q_pks])
+
+        last_ver_param = (from_ver - 1) if (from_pk is not None and from_ver > 0) else from_ver
+        params: dict[str, Any] = {"last_ver": last_ver_param}
+        where_sql = ""
+        if from_pk is not None:
+            params["_ct_ver"] = from_ver
+            or_clauses: list[str] = []
+            for i in range(len(table.primary_keys)):
+                eq_parts: list[str] = []
+                for j in range(i):
+                    p_eq = f"_ct_eq_{i}_{j}"
+                    params[p_eq] = from_pk[table.primary_keys[j]]
+                    eq_parts.append(f"ct.[{q_pks[j]}] = :{p_eq}")
+                p_gt = f"_ct_gt_{i}"
+                params[p_gt] = from_pk[table.primary_keys[i]]
+                eq_parts.append(f"ct.[{q_pks[i]}] > :{p_gt}")
+                or_clauses.append("(" + " AND ".join(eq_parts) + ")")
+            keyset_sql = " OR ".join(or_clauses)
+            where_sql = f"WHERE ct.SYS_CHANGE_VERSION > :_ct_ver OR (ct.SYS_CHANGE_VERSION = :_ct_ver AND ({keyset_sql}))"
+
         rows = self.db.execute_read_only(
             f"""
             SELECT TOP ({int(batch_size)}) ct.SYS_CHANGE_VERSION, ct.SYS_CHANGE_OPERATION,
                    {pk_select}, {col_select}
             FROM CHANGETABLE(CHANGES {qtable}, :last_ver) AS ct
             LEFT JOIN {qtable} AS t ON {join_cond}
-            ORDER BY ct.SYS_CHANGE_VERSION ASC
+            {where_sql}
+            ORDER BY {order_clause}
             """,
-            {"last_ver": int(from_position)},
+            params,
         )
         events: list[CDCEvent] = []
         op_map: dict[str, CDCOperation] = {"I": "INSERT", "U": "UPDATE", "D": "DELETE"}
         for r in rows:
-            op = op_map.get(str(r["SYS_CHANGE_OPERATION"]).upper(), "UPDATE")
+            op_code = str(r["SYS_CHANGE_OPERATION"]).upper()
+            op = op_map.get(op_code)
+            if op is None:
+                raise ValueError(
+                    f"Unsupported SQL Server SYS_CHANGE_OPERATION {r['SYS_CHANGE_OPERATION']!r} "
+                    f"on '{table.table_name}'."
+                )
             pos = str(r["SYS_CHANGE_VERSION"])
             pk = {k: r.get(f"__pk_{k}") for k in table.primary_keys}
             after = None if op == "DELETE" else {c.name: r.get(c.name) for c in table.columns}
@@ -300,5 +358,10 @@ class SQLServerCDCConnector(BaseCDCConnector):
                     sequence_number=0,
                 )
             )
-        end_pos = events[-1].source_position if events else cur_ver
-        return CDCBatchFetch(events=events, start_position=from_position, end_position=end_pos, has_more=(len(rows) >= batch_size))
+        has_more = len(rows) >= batch_size
+        if has_more and events:
+            last_pk_json = json.dumps(events[-1].primary_key, sort_keys=True, separators=(",", ":"), default=str)
+            end_pos = f"{events[-1].source_position}:{last_pk_json}"
+        else:
+            end_pos = cur_ver
+        return CDCBatchFetch(events=events, start_position=from_position, end_position=end_pos, has_more=has_more)

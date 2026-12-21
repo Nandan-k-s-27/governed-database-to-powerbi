@@ -2025,3 +2025,92 @@ def test_bug22_sqlserver_cdc_pages_on_lsn_seqval_and_keeps_update_pairs() -> Non
     b3 = ss.extract_changes(tbl, b2.end_position, batch_size=2)
     assert b3.events == []
     assert b3.has_more is False
+
+
+# --- Bug 23: SQL Server Change Tracking TOP cuts inside a version and skips the rest ---
+
+
+def test_bug23_sqlserver_change_tracking_pages_on_version_and_primary_key() -> None:
+    import re
+    from src.cdc.sqlserver_cdc import SQLServerCDCConnector
+    from src.connectors import SQLServerConnector
+    from src.connectors.base_connector import CDCCapability, DiscoveredColumn, DiscoveredTable
+
+    ss_db = SQLServerConnector(
+        ConnectionConfig(connection_id="ss23", tenant_id="t_b23", name="ss", dialect="sqlserver", database_name="db")
+    )
+    ss = SQLServerCDCConnector(ss_db)
+    tbl = DiscoveredTable(
+        database_name="db", schema_name="dbo", table_name="items",
+        columns=[
+            DiscoveredColumn(name="store_id", ordinal_position=0, data_type="INT", is_primary_key=True),
+            DiscoveredColumn(name="sku", ordinal_position=1, data_type="VARCHAR(20)", is_primary_key=True),
+            DiscoveredColumn(name="qty", ordinal_position=2, data_type="INT"),
+        ],
+        primary_keys=["store_id", "sku"],
+        cdc_capability=CDCCapability(mechanism="sqlserver_change_tracking", is_native_log_cdc=False, enabled=True),
+    )
+
+    # 3 changes share SYS_CHANGE_VERSION=5 across a composite PK; batch_size=2 splits version 5!
+    ct_data = [
+        {"SYS_CHANGE_VERSION": 5, "SYS_CHANGE_OPERATION": "I", "__pk_store_id": 1, "__pk_sku": "A", "store_id": 1, "sku": "A", "qty": 1},
+        {"SYS_CHANGE_VERSION": 5, "SYS_CHANGE_OPERATION": "U", "__pk_store_id": 1, "__pk_sku": "B", "store_id": 1, "sku": "B", "qty": 2},
+        {"SYS_CHANGE_VERSION": 5, "SYS_CHANGE_OPERATION": "I", "__pk_store_id": 2, "__pk_sku": "A", "store_id": 2, "sku": "A", "qty": 3},
+    ]
+
+    min_ver_holder = {"v": 1}
+
+    def _fake_ct(sql, params=None):
+        if "CHANGE_TRACKING_CURRENT_VERSION" in sql:
+            return [{"cur_ver": 5}]
+        if "CHANGE_TRACKING_MIN_VALID_VERSION" in sql:
+            return [{"min_ver": min_ver_holder["v"]}]
+        params = params or {}
+        last_ver = int(params["last_ver"])
+        rows = [r for r in ct_data if r["SYS_CHANGE_VERSION"] > last_ver]
+        if "_ct_ver" in params:
+            ct_v = int(params["_ct_ver"])
+            # Evaluate composite keyset filter (store_id, sku)
+            gt0 = params.get("_ct_gt_0")
+            eq1_0 = params.get("_ct_eq_1_0")
+            gt1 = params.get("_ct_gt_1")
+            rows = [
+                r for r in rows
+                if r["SYS_CHANGE_VERSION"] > ct_v
+                or (
+                    r["SYS_CHANGE_VERSION"] == ct_v
+                    and (r["__pk_store_id"] > gt0 or (r["__pk_store_id"] == eq1_0 and r["__pk_sku"] > gt1))
+                )
+            ]
+        rows = sorted(rows, key=lambda r: (r["SYS_CHANGE_VERSION"], r["__pk_store_id"], r["__pk_sku"]))
+        top_m = re.search(r"TOP\s*\((\d+)\)", sql)
+        lim = int(top_m.group(1)) if top_m else len(rows)
+        return rows[:lim]
+
+    ss_db.execute_read_only = _fake_ct  # type: ignore[method-assign]
+
+    # Page 1 starts at legacy plain version "4"
+    b1 = ss.extract_changes(tbl, "4", batch_size=2)
+    assert [(e.primary_key["store_id"], e.primary_key["sku"]) for e in b1.events] == [(1, "A"), (1, "B")]
+    assert b1.has_more is True
+    assert b1.end_position.startswith("5:")
+
+    # Page 2 resumes mid-version 5 (even though cur_ver == 5!) and gets the 3rd row
+    assert ss.check_log_retention(tbl, b1.end_position) is True
+    b2 = ss.extract_changes(tbl, b1.end_position, batch_size=2)
+    assert [(e.primary_key["store_id"], e.primary_key["sku"]) for e in b2.events] == [(2, "A")]
+    assert b2.has_more is False
+    assert b2.end_position == "5"
+
+    # If min_valid_version advanced to 5, mid-version cursor requiring last_ver=4 must fail retention
+    min_ver_holder["v"] = 5
+    assert ss.check_log_retention(tbl, b1.end_position) is False
+
+    # Unknown SYS_CHANGE_OPERATION must raise ValueError instead of silently defaulting to UPDATE
+    min_ver_holder["v"] = 1
+    ct_data[:] = [{"SYS_CHANGE_VERSION": 6, "SYS_CHANGE_OPERATION": "X", "__pk_store_id": 1, "__pk_sku": "Z", "store_id": 1, "sku": "Z", "qty": 0}]
+    ss_db.execute_read_only = lambda sql, params=None: (  # type: ignore[method-assign]
+        [{"cur_ver": 6}] if "CURRENT_VERSION" in sql else ([{"min_ver": 1}] if "MIN_VALID_VERSION" in sql else ct_data)
+    )
+    with pytest.raises(ValueError, match="SYS_CHANGE_OPERATION"):
+        ss.extract_changes(tbl, "5", batch_size=2)
