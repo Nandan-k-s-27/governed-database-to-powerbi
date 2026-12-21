@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import decimal
 import hashlib
 from typing import Any
 
@@ -24,6 +25,9 @@ class DataMasker:
 
     def mask_value(self, value: Any, entity_hint: str | None = None) -> Any:
         if value is None:
+            return None
+        # Preserve non-string column types (never stringify numerics/booleans/binary values).
+        if isinstance(value, (bool, int, float, decimal.Decimal, bytes, bytearray, memoryview)):
             return None
         s = str(value)
         if not s:

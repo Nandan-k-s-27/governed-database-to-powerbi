@@ -1260,3 +1260,60 @@ def test_bug12_date_to_surrogate_key_validates_dates_and_bounds_dim_date_sentine
     assert dd.height < 5_000
     f = wh.publisher.load_current_table("FactSale")
     assert f.filter(pl.col("sale_id") == 2)["date_sk"][0] == UNKNOWN_SK
+
+
+# --- Bug 13: Masking turns numeric 50000.0 into string "5*****0" ---
+
+
+def test_bug13_masking_preserves_numeric_column_types(tmp_path: Path) -> None:
+    from decimal import Decimal
+    from src.config.control_plane import ControlPlaneDB
+    from src.connectors import ConnectionConfig
+    from src.connectors.base_connector import DiscoveredColumn, DiscoveredTable
+    from src.governance import AccessContext, DataMasker, GovernanceService
+    from src.metadata import MetadataRegistry
+
+    masker = DataMasker("t_b13")
+    assert masker.mask_value(50000.0, "salary") is None
+    assert masker.mask_value(50000, "salary") is None
+    assert masker.mask_value(Decimal("50000.00"), "salary") is None
+    assert masker.mask_value(True, "flag") is None
+    assert masker.mask_value("alice@example.com", "email") == "a***@example.com"
+    assert masker.mask_value("9876543210", "phone") == "******3210"
+
+    # End-to-end via GovernanceService: masked salary column stays non-string so Polars sum() works!
+    paths = PlatformSettings(storage_root=tmp_path / "storage").tenant_paths("t_b13")
+    cp = ControlPlaneDB.for_tenant(paths)
+    reg = MetadataRegistry(cp, "t_b13")
+    reg.register_connection(
+        ConnectionConfig(
+            connection_id="c1", tenant_id="t_b13", name="C1", dialect="sqlite", database_name="hr.db"
+        )
+    )
+    reg.register_discovered_table(
+        "c1",
+        DiscoveredTable(
+            database_name="hr",
+            schema_name="main",
+            table_name="payroll",
+            columns=[
+                DiscoveredColumn(name="emp_id", ordinal_position=0, data_type="INT", is_primary_key=True),
+                DiscoveredColumn(name="salary", ordinal_position=1, data_type="REAL"),
+            ],
+            primary_keys=["emp_id"],
+        ),
+    )
+    gov = GovernanceService(tenant_id="t_b13", control_plane=cp, registry=reg)
+    analyst = AccessContext(actor="a", role="ANALYST", tenant_id="t_b13", purpose="analytics")
+    res = gov.enforce_and_transform(
+        analyst,
+        table_id="c1::main.payroll",
+        table_name="payroll",
+        rows=[{"emp_id": 1, "salary": 50000.0}, {"emp_id": 2, "salary": 75000.0}],
+        action="read_analytics",
+        primary_keys={"emp_id"},
+    )
+    assert "salary" in res.masked_columns
+    df = pl.DataFrame(res.rows)
+    assert df.schema["salary"] != pl.String
+    assert all(not isinstance(v, str) for v in df["salary"].to_list())
