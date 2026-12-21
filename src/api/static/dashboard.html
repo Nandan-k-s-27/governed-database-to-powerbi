@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Automated BI Platform — Control Plane Monitor</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111a2e;
+      --border: #22314f;
+      --text: #e6eefc;
+      --muted: #8ea4c8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--text); padding: 20px 28px;
+    }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 22px; border-bottom: 1px solid var(--border); padding-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 1.35rem; font-weight: 600; letter-spacing: -0.01em; }
+    .controls { display: flex; gap: 10px; align-items: center; }
+    select, button {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      padding: 7px 12px; border-radius: 8px; font-size: 0.9rem; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    .badge {
+      padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      background: rgba(34,197,94,0.15); color: var(--ok); border: 1px solid rgba(34,197,94,0.4);
+    }
+    .badge.degraded {
+      background: rgba(245,158,11,0.15); color: var(--warn); border-color: rgba(245,158,11,0.4);
+    }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px; margin-bottom: 18px;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px;
+    }
+    .card h2 {
+      margin: 0 0 12px 0; font-size: 0.85rem; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--accent);
+    }
+    .kv { display: flex; justify-content: space-between; padding: 4px 0; font-size: 0.88rem; border-bottom: 1px solid rgba(255,255,255,0.04); }
+    .kv span:first-child { color: var(--muted); }
+    .kv strong { font-variant-numeric: tabular-nums; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    .empty { color: var(--muted); font-size: 0.88rem; padding: 10px 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>AI-Powered Automated BI Platform — Live Monitor</h1>
+      <div style="color:var(--muted);font-size:0.82rem;margin-top:4px;">Real backend metrics from SQLite WAL Control Plane & ZSTD Parquet Storage (zero fabricated stats)</div>
+    </div>
+    <div class="controls">
+      <select id="tenantSelect"></select>
+      <span id="healthBadge" class="badge">LOADING</span>
+      <button onclick="loadAll()">Refresh</button>
+    </div>
+  </header>
+
+  <div id="metricsGrid" class="grid"></div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Demand Forecast (Actual vs Projected)</h2>
+      <div id="forecastBox" class="empty">Select a tenant with a built warehouse to view demand forecast.</div>
+    </div>
+    <div class="card">
+      <h2>Recent Audit Log (Hash-Chained, PII-Redacted)</h2>
+      <div id="auditMeta" style="font-size:0.8rem;color:var(--muted);margin-bottom:8px;"></div>
+      <div id="auditBox"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Recent Batches</h2>
+    <div id="batchesBox"></div>
+  </div>
+
+  <script>
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+    const fmt = (n) => (n === null || n === undefined) ? "-" : Number(n).toLocaleString();
+    const fmtBytes = (b) => {
+      if (!b) return "0 B";
+      const u = ["B","KB","MB","GB"]; let i = 0; let v = b;
+      while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+      return `${v.toFixed(1)} ${u[i]}`;
+    };
+
+    function sectionCard(title, rows) {
+      return `<div class="card"><h2>${esc(title)}</h2>${rows.map(([k,v]) =>
+        `<div class="kv"><span>${esc(k)}</span><strong>${esc(v)}</strong></div>`
+      ).join("")}</div>`;
+    }
+
+    async function init() {
+      const res = await fetch("/api/tenants");
+      const data = await res.json();
+      const sel = document.getElementById("tenantSelect");
+      sel.innerHTML = "";
+      if (!data.tenants.length) {
+        document.getElementById("metricsGrid").innerHTML = `<div class="card"><h2>No Tenants Yet</h2><div class="empty">Run <code>db2pbip init-demo</code> or ingest a database first.</div></div>`;
+        document.getElementById("healthBadge").textContent = "NO TENANTS";
+        return;
+      }
+      for (const t of data.tenants) {
+        const opt = document.createElement("option");
+        opt.value = t; opt.textContent = t; sel.appendChild(opt);
+      }
+      sel.onchange = loadAll;
+      loadAll();
+    }
+
+    async function loadAll() {
+      const tid = document.getElementById("tenantSelect").value;
+      if (!tid) return;
+      const [hRes, aRes, bRes, fRes] = await Promise.all([
+        fetch(`/api/${tid}/health`),
+        fetch(`/api/${tid}/audit?limit=8`),
+        fetch(`/api/${tid}/batches?limit=8`),
+        fetch(`/api/${tid}/forecast?horizon=6`),
+      ]);
+      const health = await hRes.json();
+      const m = health.metrics;
+      const badge = document.getElementById("healthBadge");
+      badge.textContent = health.status;
+      badge.className = health.status === "HEALTHY" ? "badge" : "badge degraded";
+
+      document.getElementById("metricsGrid").innerHTML = [
+        sectionCard("Ingestion", [
+          ["Databases (Connected / Total)", `${m.ingestion.connected_databases} / ${m.ingestion.total_databases}`],
+          ["Tables Discovered", fmt(m.ingestion.tables_discovered)],
+          ["Initial Load Progress", `${m.ingestion.initial_load_progress_pct}%`],
+          ["CDC Events Received / Processed", `${fmt(m.ingestion.cdc_events_received)} / ${fmt(m.ingestion.cdc_events_processed)}`],
+          ["Inserts / Updates / Deletes", `${fmt(m.ingestion.records_inserted)} / ${fmt(m.ingestion.records_updated)} / ${fmt(m.ingestion.records_deleted)}`],
+        ]),
+        sectionCard("Batch Processing", [
+          ["Total / Succeeded / Failed", `${m.batch_processing.total_batches} / ${m.batch_processing.successful_batches} / ${m.batch_processing.failed_batches}`],
+          ["Retries / Open DLQ", `${m.batch_processing.retry_count} / ${m.batch_processing.open_dead_letter_events}`],
+          ["Avg Duration", `${m.batch_processing.avg_processing_time_ms} ms`],
+          ["Throughput", `${fmt(m.batch_processing.records_per_second)} rec/s`],
+          ["Current Status", m.batch_processing.current_status],
+        ]),
+        sectionCard("Storage (Parquet ZSTD)", [
+          ["Raw / Processed / Analytics", `${fmtBytes(m.storage.raw_storage_bytes)} / ${fmtBytes(m.storage.processed_storage_bytes)} / ${fmtBytes(m.storage.analytics_storage_bytes)}`],
+          ["Parquet Files", fmt(m.storage.parquet_file_count)],
+          ["Avg File Size", fmtBytes(m.storage.avg_file_size_bytes)],
+          ["Compression Ratio", `${m.storage.compression_ratio}x`],
+          ["Compaction Runs", fmt(m.storage.compaction_runs)],
+        ]),
+        sectionCard("Data Quality", [
+          ["Valid Records", fmt(m.data_quality.valid_records)],
+          ["Invalid / Quarantined", `${fmt(m.data_quality.invalid_records)} / ${fmt(m.data_quality.quarantined_records)}`],
+          ["Avg Quality Score", `${m.data_quality.avg_quality_score}%`],
+          ["Batches With Rule Failures", fmt(m.data_quality.batches_with_failed_rules)],
+        ]),
+        sectionCard("Governance & Privacy", [
+          ["Sensitive Columns", fmt(m.governance.sensitive_columns)],
+          ["PII Detections", fmt(m.governance.pii_detections)],
+          ["Allowed / Blocked or Suspended", `${fmt(m.governance.allowed_requests)} / ${fmt(m.governance.blocked_or_suspended_requests)}`],
+          ["Masked Records", fmt(m.governance.masked_records)],
+        ]),
+        sectionCard("Warehouse & Power BI", [
+          ["Published Version", `v${m.warehouse.published_version}`],
+          ["Facts / Dimensions", `${m.warehouse.fact_count} / ${m.warehouse.dimension_count}`],
+          ["SCD Type 2 Changes", fmt(m.warehouse.scd2_changes)],
+          ["Referential Integrity", m.warehouse.referential_integrity_valid ? "VALID" : "VIOLATION"],
+          ["PBIP Status", `${m.powerbi.model_generation_status} (v${m.powerbi.model_version})`],
+        ]),
+      ].join("");
+
+      const audit = await aRes.json();
+      document.getElementById("auditMeta").textContent =
+        `Hash chain: ${audit.integrity_valid ? "VERIFIED" : "TAMPERED"} (${audit.verified_count} entries)`;
+      document.getElementById("auditBox").innerHTML = audit.entries.length
+        ? `<table><tr><th>Layer</th><th>Action</th><th>Resource</th><th>Status</th></tr>${
+            audit.entries.map(e => `<tr><td>${esc(e.layer)}</td><td>${esc(e.action)}</td><td>${esc(e.resource)}</td><td>${esc(e.status)}</td></tr>`).join("")
+          }</table>`
+        : `<div class="empty">No audit events yet.</div>`;
+
+      const batches = await bRes.json();
+      document.getElementById("batchesBox").innerHTML = batches.batches.length
+        ? `<table><tr><th>Batch ID</th><th>Mode</th><th>Table</th><th>Records</th><th>I/U/D</th><th>Status</th><th>ms</th></tr>${
+            batches.batches.map(b => `<tr><td>${esc(b.batch_id)}</td><td>${esc(b.mode)}</td><td>${esc(b.table_id)}</td><td>${fmt(b.record_count)}</td><td>${fmt(b.insert_count)}/${fmt(b.update_count)}/${fmt(b.delete_count)}</td><td>${esc(b.processing_status)}</td><td>${esc(b.duration_ms ?? "-")}</td></tr>`).join("")
+          }</table>`
+        : `<div class="empty">No batches executed yet.</div>`;
+
+      const fBox = document.getElementById("forecastBox");
+      if (fRes.ok) {
+        const fc = await fRes.json();
+        const vals = fc.series.flatMap(p => [p.actual ?? 0, p.forecast ?? 0, p.upper_95 ?? 0]);
+        const maxV = Math.max(...vals, 1);
+        const W = 440, H = 170, pad = 24;
+        const xAt = (i) => pad + (i / Math.max(fc.series.length - 1, 1)) * (W - 2 * pad);
+        const yAt = (v) => H - pad - (v / maxV) * (H - 2 * pad);
+        const actPts = fc.series.map((p, i) => p.actual !== null ? `${xAt(i)},${yAt(p.actual)}` : null).filter(Boolean).join(" ");
+        const fcPts = fc.series.map((p, i) => p.forecast !== null ? `${xAt(i)},${yAt(p.forecast)}` : null).filter(Boolean).join(" ");
+        const bandUpper = fc.series.map((p, i) => p.upper_95 !== null ? `${xAt(i)},${yAt(p.upper_95)}` : null).filter(Boolean);
+        const bandLower = fc.series.map((p, i) => p.lower_95 !== null ? `${xAt(i)},${yAt(p.lower_95)}` : null).filter(Boolean).reverse();
+        const bandPoly = bandUpper.length ? `<polygon fill="rgba(245,158,11,0.16)" stroke="none" points="${bandUpper.concat(bandLower).join(" ")}"/>` : "";
+        fBox.innerHTML = `<div style="font-size:0.78rem;color:var(--muted);margin-bottom:6px;">${esc(fc.metric_column)} (${esc(fc.method)}, slope=${esc(fc.trend_slope)})</div>
+          <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;">
+            ${bandPoly}
+            <polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${actPts}"/>
+            <polyline fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5,4" points="${fcPts}"/>
+          </svg>
+          <div style="font-size:0.76rem;color:var(--muted);">Blue: Actual | Dashed Amber: Trend Forecast & 95% CI (${fmt(fc.horizon_periods)} periods)</div>`;
+      } else {
+        fBox.innerHTML = `<div class="empty">Forecast unavailable until time-series warehouse data is built.</div>`;
+      }
+    }
+    init();
+  </script>
+</body>
+</html>

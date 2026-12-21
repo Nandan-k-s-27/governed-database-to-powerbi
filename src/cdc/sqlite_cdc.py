@@ -1,0 +1,195 @@
+"""Local SQLite trigger-based CDC simulator for realistic offline integration testing.
+
+NOTE: This is explicitly a local test/dev CDC harness (is_native_log_cdc = False),
+NOT native database WAL/LSN/binlog CDC.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from src.config.control_plane import utc_now_iso
+from src.connectors.base_connector import DiscoveredTable
+from src.connectors.sqlite_connector import SQLiteConnector
+from .base_cdc import (
+    BaseCDCConnector,
+    CDCBatchFetch,
+    CDCEvent,
+    CDCOperation,
+    SourceLogExpiredError,
+    make_event_id,
+)
+
+_SAFE_SQL_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _check_ident(name: str) -> str:
+    if not _SAFE_SQL_IDENT.match(name):
+        raise ValueError(f"Unsafe SQLite CDC trigger identifier: {name!r}")
+    return name
+
+
+def install_sqlite_cdc_triggers(
+    db_path: Path,
+    table_name: str,
+    primary_keys: list[str],
+    columns: list[str],
+) -> None:
+    """Install INSERT/UPDATE/DELETE triggers writing JSON before/after images to _cdc_change_log."""
+    _check_ident(table_name)
+    for c in list(primary_keys) + list(columns):
+        _check_ident(c)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS _cdc_change_log (
+                seq_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                table_name   TEXT NOT NULL,
+                operation    TEXT NOT NULL,
+                pk_json      TEXT NOT NULL,
+                before_json  TEXT,
+                after_json   TEXT,
+                tx_id        TEXT,
+                event_ts     TEXT NOT NULL
+            )
+            """
+        )
+
+        def _json_obj(prefix: str, cols: list[str]) -> str:
+            pairs = ", ".join(f"'{c}', {prefix}.\"{c}\"" for c in cols)
+            return f"json_object({pairs})"
+
+        pk_new = _json_obj("NEW", primary_keys) if primary_keys else _json_obj("NEW", columns)
+        pk_old = _json_obj("OLD", primary_keys) if primary_keys else _json_obj("OLD", columns)
+        row_new = _json_obj("NEW", columns)
+        row_old = _json_obj("OLD", columns)
+        ts_expr = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+
+        conn.executescript(
+            f"""
+            DROP TRIGGER IF EXISTS _cdc_{table_name}_ai;
+            CREATE TRIGGER _cdc_{table_name}_ai AFTER INSERT ON "{table_name}"
+            BEGIN
+                INSERT INTO _cdc_change_log (table_name, operation, pk_json, before_json, after_json, event_ts)
+                VALUES ('{table_name}', 'INSERT', {pk_new}, NULL, {row_new}, {ts_expr});
+            END;
+
+            DROP TRIGGER IF EXISTS _cdc_{table_name}_au;
+            CREATE TRIGGER _cdc_{table_name}_au AFTER UPDATE ON "{table_name}"
+            BEGIN
+                INSERT INTO _cdc_change_log (table_name, operation, pk_json, before_json, after_json, event_ts)
+                VALUES ('{table_name}', 'UPDATE', {pk_new}, {row_old}, {row_new}, {ts_expr});
+            END;
+
+            DROP TRIGGER IF EXISTS _cdc_{table_name}_ad;
+            CREATE TRIGGER _cdc_{table_name}_ad AFTER DELETE ON "{table_name}"
+            BEGIN
+                INSERT INTO _cdc_change_log (table_name, operation, pk_json, before_json, after_json, event_ts)
+                VALUES ('{table_name}', 'DELETE', {pk_old}, {row_old}, NULL, {ts_expr});
+            END;
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class SQLiteSimulatedCDCConnector(BaseCDCConnector):
+    """Reads trigger-captured INSERT/UPDATE/DELETE events with before/after images."""
+
+    is_native_log_cdc = False
+
+    def __init__(self, db_connector: SQLiteConnector, connector_id: str | None = None) -> None:
+        self.db = db_connector
+        self.connector_id = connector_id or f"sqlite_sim_cdc::{db_connector.config.connection_id}"
+
+    def capture_current_position(self) -> str:
+        rows = self.db.execute_read_only(
+            "SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM _cdc_change_log"
+        )
+        return str(int(rows[0]["max_seq"])) if rows else "0"
+
+    def check_log_retention(self, table: DiscoveredTable, last_position: str) -> bool:
+        try:
+            last_i = int(last_position)
+        except (TypeError, ValueError):
+            return False
+        rows = self.db.execute_read_only(
+            "SELECT MIN(seq_id) AS min_seq, MAX(seq_id) AS max_seq FROM _cdc_change_log"
+        )
+        if not rows or rows[0]["min_seq"] is None:
+            return True
+        min_i = int(rows[0]["min_seq"])
+        # If events were purged strictly past last_position + 1, retention expired
+        return last_i == 0 or last_i >= min_i - 1
+
+    def extract_changes(
+        self,
+        table: DiscoveredTable,
+        from_position: str | None,
+        batch_size: int = 5_000,
+    ) -> CDCBatchFetch:
+        if from_position and not self.check_log_retention(table, from_position):
+            raise SourceLogExpiredError(
+                f"Simulated CDC log purged past position {from_position} for '{table.table_name}'."
+            )
+
+        start_seq = int(from_position) if from_position else 0
+        rows = self.db.execute_read_only(
+            """
+            SELECT seq_id, table_name, operation, pk_json, before_json, after_json, tx_id, event_ts
+            FROM _cdc_change_log
+            WHERE table_name = :tbl AND seq_id > :after_seq
+            ORDER BY seq_id ASC
+            LIMIT :lim
+            """,
+            {"tbl": table.table_name, "after_seq": start_seq, "lim": int(batch_size)},
+        )
+
+        table_id = f"{self.db.config.connection_id}::{table.table_id}"
+        events: list[CDCEvent] = []
+        for r in rows:
+            pos = str(int(r["seq_id"]))
+            op: CDCOperation = r["operation"]  # type: ignore[assignment]
+            pk = json.loads(r["pk_json"])
+            before = json.loads(r["before_json"]) if r["before_json"] is not None else None
+            after = json.loads(r["after_json"]) if r["after_json"] is not None else None
+            events.append(
+                CDCEvent(
+                    event_id=make_event_id(
+                        tenant_id=self.db.config.tenant_id,
+                        connection_id=self.db.config.connection_id,
+                        table_id=table_id,
+                        source_position=pos,
+                        source_tx_id=r.get("tx_id"),
+                        sequence_number=int(r["seq_id"]),
+                        operation=op,
+                        primary_key=pk,
+                    ),
+                    tenant_id=self.db.config.tenant_id,
+                    database_id=self.db.config.database_name,
+                    connection_id=self.db.config.connection_id,
+                    table_name=table.table_name,
+                    table_id=table_id,
+                    primary_key=pk,
+                    operation=op,
+                    before_image=before,
+                    after_image=after,
+                    source_tx_id=r.get("tx_id"),
+                    source_position=pos,
+                    event_timestamp=str(r["event_ts"] or utc_now_iso()),
+                    sequence_number=int(r["seq_id"]),
+                )
+            )
+        end_pos = events[-1].source_position if events else str(start_seq)
+        return CDCBatchFetch(
+            events=events,
+            start_position=str(start_seq),
+            end_position=end_pos,
+            has_more=(len(rows) >= batch_size),
+        )

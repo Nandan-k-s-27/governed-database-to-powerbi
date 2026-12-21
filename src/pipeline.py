@@ -1,0 +1,416 @@
+"""End-to-end tenant pipeline orchestrator connecting every layer cleanly."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+from src.audit import AuditLogger, LineageTracker
+from src.batch import BatchManager, DeadLetterQueue
+from src.cdc import BaseCDCConnector, CDCEventProcessor, CheckpointManager
+from src.config import LocalEncryptedSecretsManager, PlatformSettings
+from src.config.control_plane import ControlPlaneDB
+from src.connectors import BaseConnector, DiscoveredTable
+from src.governance import AccessContext, GovernanceService, PresidioPIIDetector
+from src.ingestion import FullLoadEngine
+from src.metadata import MetadataRegistry, SchemaDiscoveryService
+from src.modeling import (
+    AIDataUnderstandingAgent,
+    DemandForecastResult,
+    DemandForecaster,
+    SanitizedDataService,
+    StarSchemaDesigner,
+    StarSchemaSpec,
+)
+from src.monitoring import PipelineMonitor, RecoveryManager
+from src.powerbi import PBIPBuildResult, PBIPGenerator
+from src.processing import DuckDBEngine, IncrementalMergeEngine
+from src.quality import DataQualityEngine, QualityRule, QuarantineStore, Reconciler
+from src.storage import ParquetCompactor, ParquetReader, ParquetWriter
+from src.warehouse import IncrementalTransformResult, IncrementalWarehouseTransformer, WarehouseSnapshotPublisher
+
+
+class TenantPipeline:
+    """Single-tenant orchestrated BI pipeline enforcing governance at every hop."""
+
+    def __init__(
+        self,
+        tenant_id: str,
+        settings: PlatformSettings | None = None,
+        secrets_manager: LocalEncryptedSecretsManager | None = None,
+    ) -> None:
+        self.settings = settings or PlatformSettings()
+        self.tenant_id = tenant_id
+        self.paths = self.settings.tenant_paths(tenant_id)
+        self.paths.ensure_dirs()
+        self.cp = ControlPlaneDB.for_tenant(self.paths)
+        self.secrets = secrets_manager or LocalEncryptedSecretsManager(self.settings.storage_root)
+
+        self.detector = PresidioPIIDetector()
+        self.registry = MetadataRegistry(self.cp, tenant_id)
+        self.governance = GovernanceService(
+            tenant_id=tenant_id,
+            control_plane=self.cp,
+            registry=self.registry,
+            secrets_manager=self.secrets,
+            detector=self.detector,
+        )
+        self.dq = DataQualityEngine(self.cp, tenant_id)
+        self.quarantine = QuarantineStore(self.paths)
+        self.writer = ParquetWriter(self.settings.parquet, control_plane=self.cp, tenant_id=tenant_id)
+        self.reader = ParquetReader()
+        self.compactor = ParquetCompactor(self.settings.parquet, control_plane=self.cp, tenant_id=tenant_id)
+        self.merge = IncrementalMergeEngine(self.paths, parquet_writer=self.writer, parquet_reader=self.reader)
+        self.duckdb = DuckDBEngine(self.paths, self.settings.duckdb)
+        self.audit = AuditLogger(self.cp, tenant_id, self.paths.audit_log, detector=self.detector)
+        self.lineage = LineageTracker(self.cp, tenant_id, self.paths.lineage_log)
+        self.checkpoints = CheckpointManager(self.cp, tenant_id)
+        self.batches = BatchManager(self.cp, tenant_id)
+        self.dlq = DeadLetterQueue(self.cp, tenant_id, self.paths.dead_letter, secrets_manager=self.secrets)
+        self.sanitized = SanitizedDataService(
+            tenant_id=tenant_id,
+            tenant_paths=self.paths,
+            registry=self.registry,
+            governance=self.governance,
+            max_sample_rows=self.settings.ai.max_sample_rows,
+        )
+        self.ai_agent = AIDataUnderstandingAgent(settings=self.settings.ai)
+        self.designer = StarSchemaDesigner(self.sanitized, ai_agent=self.ai_agent)
+        self.warehouse = IncrementalWarehouseTransformer(self.paths, self.cp)
+        self.publisher = WarehouseSnapshotPublisher(self.paths, self.cp, self.writer, self.reader)
+        self.pbip = PBIPGenerator(self.paths, self.cp)
+        self.forecaster = DemandForecaster()
+        self.monitor = PipelineMonitor(self.paths, self.cp)
+        self.recovery = RecoveryManager(self.cp, tenant_id, audit_logger=self.audit)
+        self._spec_path = self.paths.metadata / "star_schema_spec.json"
+
+    def run_initial_load(
+        self,
+        connector: BaseConnector,
+        cdc_connector: BaseCDCConnector | None = None,
+        *,
+        batch_size: int | None = None,
+        quality_rules_by_table: dict[str, list[QualityRule]] | None = None,
+    ) -> dict[str, Any]:
+        run_id = f"run_init_{uuid.uuid4().hex[:10]}"
+        self.registry.register_connection(connector.config)
+        health = connector.health_check()
+        self.registry.update_connection_health(connector.config.connection_id, health.healthy)
+        if not health.healthy:
+            raise RuntimeError(f"Source database unhealthy: {health.error}")
+
+        tables = SchemaDiscoveryService().discover(connector)
+        by_name = {t.table_name: t for t in tables}
+        drifts = {}
+        for t in tables:
+            d = self.registry.register_discovered_table(connector.config.connection_id, t)
+            drifts[t.table_name] = d.drift_class
+
+        full_loader = FullLoadEngine(
+            connector=connector, tenant_paths=self.paths, control_plane=self.cp,
+            registry=self.registry, batch_settings=self.settings.batch, parquet_writer=self.writer,
+        )
+        pos_fn = cdc_connector.capture_current_position if cdc_connector else None
+        load_results = full_loader.load_all(tables, batch_size=batch_size, position_supplier=pos_fn)
+
+        eng_ctx = AccessContext(
+            actor="pipeline_init", role="DATA_ENGINEER",
+            tenant_id=self.tenant_id, purpose="transformation",
+        )
+        rules_map = quality_rules_by_table or {}
+        processed_deltas: dict[str, list[dict[str, Any]]] = {}
+
+        for lr in load_results:
+            t_meta = by_name[lr.table_name]
+            raw_dir = self.paths.raw_snapshot_dir(lr.table_name) / lr.batch_id
+            raw_rows = self.reader.read_directory_polars(raw_dir).to_dicts() if lr.row_count > 0 else []
+
+            # Governance BEFORE processed publication
+            gov_res = self.governance.enforce_and_transform(
+                eng_ctx,
+                table_id=lr.table_id,
+                table_name=lr.table_name,
+                rows=raw_rows,
+                action="write_processed",
+                primary_keys=set(t_meta.primary_keys),
+            )
+            if gov_res.suspended_for_review:
+                self.audit.log(
+                    actor="pipeline_init", role="DATA_ENGINEER", layer="governance",
+                    action="initial_publish_suspended", resource=lr.table_id, status="SUSPENDED",
+                    details={"upgraded_columns": gov_res.upgraded_columns},
+                )
+                continue
+
+            # Data Quality validation + quarantine
+            rules = list(rules_map.get(lr.table_name, []))
+            if t_meta.primary_keys and not any(r.rule_type == "unique_pk" for r in rules):
+                rules.append(QualityRule(rule_id=f"{lr.table_name}_pk", rule_type="unique_pk", columns=t_meta.primary_keys))
+            dq_out = self.dq.validate_batch(
+                batch_id=lr.batch_id, table_id=lr.table_id, rows=gov_res.rows, rules=rules
+            )
+            if dq_out.invalid_rows:
+                self.quarantine.write_quarantined(lr.table_name, lr.batch_id, dq_out.invalid_rows)
+
+            rec = Reconciler.reconcile_snapshot(lr.row_count, len(dq_out.valid_rows), len(dq_out.invalid_rows))
+            if not rec.balanced:
+                raise RuntimeError(rec.message)
+
+            self.merge.publish_initial_snapshot(
+                lr.table_name, dq_out.valid_rows,
+                batch_id=lr.batch_id, primary_keys=t_meta.primary_keys,
+                snapshot_position=lr.snapshot_position or "0",
+            )
+            processed_deltas[lr.table_name] = dq_out.valid_rows
+
+            if cdc_connector is not None:
+                self.checkpoints.mark_snapshot_completed(
+                    connector_id=cdc_connector.connector_id,
+                    connection_id=connector.config.connection_id,
+                    table_id=lr.table_id,
+                    snapshot_position=lr.snapshot_position or "0",
+                    committed_batch_id=lr.batch_id,
+                )
+
+            self.lineage.record(
+                run_id=run_id,
+                source_ref=f"source:{lr.table_id}",
+                target_ref=f"processed:{lr.table_name}",
+                operation="INITIAL_LOAD_GOVERNED",
+                metadata={"batch_id": lr.batch_id, "rows": len(dq_out.valid_rows), "quarantined": len(dq_out.invalid_rows)},
+            )
+            self.audit.log(
+                actor="pipeline_init", role="DATA_ENGINEER", layer="ingestion",
+                action="initial_load_table", resource=lr.table_id, status="COMMITTED",
+                details={"rows": len(dq_out.valid_rows), "quarantined": len(dq_out.invalid_rows)},
+            )
+
+        return {
+            "run_id": run_id,
+            "tables_loaded": len(load_results),
+            "drifts": drifts,
+            "processed_deltas": processed_deltas,
+        }
+
+    def run_cdc_sync(
+        self,
+        connector: BaseConnector,
+        cdc_connector: BaseCDCConnector,
+        *,
+        tables: list[DiscoveredTable] | None = None,
+        batch_size: int = 5_000,
+        soft_delete_facts: bool = True,
+    ) -> dict[str, Any]:
+        run_id = f"run_cdc_{uuid.uuid4().hex[:10]}"
+        discovered = tables or SchemaDiscoveryService().discover(connector)
+        proc = CDCEventProcessor(
+            cdc_connector=cdc_connector,
+            tenant_paths=self.paths,
+            control_plane=self.cp,
+            secrets_manager=self.secrets,
+            parquet_writer=self.writer,
+            encrypt_raw_cdc=self.settings.encrypt_raw_cdc,
+        )
+        eng_ctx = AccessContext(
+            actor="pipeline_cdc", role="DATA_ENGINEER",
+            tenant_id=self.tenant_id, purpose="transformation",
+        )
+
+        deltas_for_wh: dict[str, list[dict[str, Any]]] = {}
+        suspended_tables: list[str] = []
+        resnapshot_tables: list[str] = []
+        event_counts = {"received": 0, "unique": 0, "duplicates": 0, "inserts": 0, "updates": 0, "deletes": 0}
+
+        for tbl in discovered:
+            table_id = f"{connector.config.connection_id}::{tbl.table_id}"
+            max_loops = 100
+            for _ in range(max_loops):
+                cp_before = self.checkpoints.get(cdc_connector.connector_id, table_id)
+                prev_pos = cp_before.last_committed_position if cp_before else None
+
+                res = proc.poll_and_land(
+                    tbl, connector.config.connection_id, batch_size=batch_size, commit_checkpoint=False
+                )
+                if res.resnapshot_required:
+                    resnapshot_tables.append(tbl.table_name)
+                    self.audit.log(
+                        actor="pipeline_cdc", role="DATA_ENGINEER", layer="cdc",
+                        action="resnapshot_required", resource=table_id, status="HALTED",
+                    )
+                    break
+
+                event_counts["received"] += res.received_count
+                event_counts["unique"] += res.unique_count
+                event_counts["duplicates"] += res.duplicate_count
+
+                if not res.events:
+                    proc.finalize_batch(
+                        result=res, connection_id=connector.config.connection_id,
+                        expected_previous_position=prev_pos,
+                    )
+                    break
+
+                # Validate CDC ops
+                valid_events, bad_events = self.dq.validate_cdc_events(res.events)
+                for be in bad_events:
+                    self.dlq.enqueue(
+                        batch_id=res.batch_id, table_id=table_id, event_id=be.event_id,
+                        error_type="InvalidCDCEvent", error_message="Missing PK or required image",
+                        payload=be.model_dump(),
+                    )
+                if bad_events:
+                    self.audit.log(
+                        actor="pipeline_cdc", role="DATA_ENGINEER", layer="quality",
+                        action="invalid_cdc_events_dlq", resource=table_id, status="DEAD_LETTERED",
+                        details={"count": len(bad_events), "batch_id": res.batch_id},
+                    )
+
+                # Enforce governance on BOTH before_image and after_image of every CDC event!
+                gov_events, suspended, upgraded = self.governance.govern_cdc_events(
+                    eng_ctx, valid_events, primary_keys=set(tbl.primary_keys)
+                )
+                if suspended:
+                    suspended_tables.append(tbl.table_name)
+                    self.batches.fail_batch(
+                        res.batch_id, f"Suspended: sensitivity upgrade on {upgraded}", status="FAILED"
+                    )
+                    self.audit.log(
+                        actor="pipeline_cdc", role="DATA_ENGINEER", layer="governance",
+                        action="cdc_publication_suspended", resource=table_id, status="SUSPENDED",
+                        details={"upgraded_columns": upgraded},
+                    )
+                    # Checkpoint intentionally NOT advanced!
+                    break
+
+                merge_res = self.merge.apply_cdc_events(
+                    tbl.table_name, gov_events, batch_id=res.batch_id,
+                    primary_keys=tbl.primary_keys, soft_delete=True,
+                    position_sort_key=cdc_connector.position_sort_key,
+                )
+                proc.finalize_batch(
+                    result=res, connection_id=connector.config.connection_id,
+                    expected_previous_position=prev_pos,
+                )
+
+                event_counts["inserts"] += merge_res.inserts_applied
+                event_counts["updates"] += merge_res.updates_applied
+                event_counts["deletes"] += merge_res.deletes_applied
+
+                # Build minimal delta rows for incremental star-schema update
+                delta_rows = deltas_for_wh.setdefault(tbl.table_name, [])
+                for ev in gov_events:
+                    if ev.operation == "DELETE":
+                        row = dict(ev.before_image or ev.primary_key)
+                        row["_is_deleted"] = True
+                    else:
+                        row = dict(ev.after_image or {})
+                        row["_is_deleted"] = False
+                    row["_cdc_event_ts"] = ev.event_timestamp
+                    row["_cdc_pos"] = ev.source_position
+                    delta_rows.append(row)
+
+                self.lineage.record(
+                    run_id=run_id, source_ref=f"cdc:{table_id}",
+                    target_ref=f"processed:{tbl.table_name}", operation="CDC_INCREMENTAL_MERGE",
+                    metadata={"batch_id": res.batch_id, "inserts": merge_res.inserts_applied,
+                              "updates": merge_res.updates_applied, "deletes": merge_res.deletes_applied},
+                )
+                if not res.has_more:
+                    break
+
+        wh_res: IncrementalTransformResult | None = None
+        if deltas_for_wh and self._spec_path.exists():
+            spec = self.load_star_schema_spec()
+            wh_res = self.warehouse.apply_source_deltas(
+                spec, deltas_for_wh, full_rebuild=False, soft_delete_facts=soft_delete_facts
+            )
+            self.lineage.record(
+                run_id=run_id, source_ref=f"processed:{sorted(deltas_for_wh)}",
+                target_ref=f"analytics:v{wh_res.snapshot.version}", operation="INCREMENTAL_STAR_SCHEMA",
+                metadata={"rebuilt_dims": wh_res.rebuilt_dimensions, "rebuilt_facts": wh_res.rebuilt_facts,
+                          "scd2_new_versions": wh_res.scd2_new_versions},
+            )
+
+        return {
+            "run_id": run_id,
+            "events": event_counts,
+            "suspended_tables": suspended_tables,
+            "resnapshot_tables": resnapshot_tables,
+            "warehouse_update": wh_res.model_dump() if wh_res else None,
+        }
+
+    def design_and_build_warehouse(
+        self,
+        *,
+        full_rebuild: bool = True,
+        project_name: str = "AutomatedBI",
+    ) -> dict[str, Any]:
+        run_id = f"run_model_{uuid.uuid4().hex[:10]}"
+        prev_ver = self.load_star_schema_spec().model_version if self._spec_path.exists() else 0
+        spec, val = self.designer.design_and_validate(model_version=prev_ver + 1)
+        self._spec_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
+
+        # Load governed processed tables into initial star schema build
+        source_deltas: dict[str, list[dict[str, Any]]] = {}
+        for meta in self.registry.list_tables():
+            if meta.get("governance_status", "APPROVED").startswith("SUSPENDED"):
+                continue
+            tname = meta["table_name"]
+            tdir = self.paths.processed_table_dir(tname)
+            if tdir.exists():
+                df = self.reader.read_directory_polars(tdir)
+                if not df.is_empty():
+                    source_deltas[tname] = df.to_dicts()
+
+        wh_res = self.warehouse.apply_source_deltas(spec, source_deltas, full_rebuild=full_rebuild)
+        pbip_res: PBIPBuildResult = self.pbip.generate(spec, project_name=project_name)
+
+        self.lineage.record(
+            run_id=run_id, source_ref="processed:*",
+            target_ref=f"analytics:v{wh_res.snapshot.version}", operation="STAR_SCHEMA_BUILD",
+            metadata={"model_version": spec.model_version, "generated_by": spec.generated_by},
+        )
+        self.lineage.record(
+            run_id=run_id, source_ref=f"analytics:v{wh_res.snapshot.version}",
+            target_ref=f"powerbi:{pbip_res.project_name}", operation="PBIP_GENERATION",
+            metadata={"pbip_path": pbip_res.pbip_path, "valid": pbip_res.validation.valid},
+        )
+        self.audit.log(
+            actor="ai_modeling_agent", role="AI_AGENT", layer="modeling",
+            action="build_warehouse_and_pbip", resource=project_name,
+            status="SUCCESS" if pbip_res.validation.valid else "INVALID",
+            details={"warehouse_version": wh_res.snapshot.version, "pbip_valid": pbip_res.validation.valid},
+        )
+        return {
+            "spec": spec.model_dump(),
+            "spec_validation": val.model_dump(),
+            "warehouse": wh_res.model_dump(),
+            "pbip": pbip_res.model_dump(),
+        }
+
+    def load_star_schema_spec(self) -> StarSchemaSpec:
+        return StarSchemaSpec.model_validate_json(self._spec_path.read_text(encoding="utf-8"))
+
+    def forecast_demand(
+        self,
+        fact_table: str | None = None,
+        *,
+        date_column: str | None = None,
+        value_column: str | None = None,
+        horizon: int = 6,
+    ) -> DemandForecastResult:
+        spec = self.load_star_schema_spec()
+        fact = next(
+            (f for f in spec.facts if fact_table is None or f.name == fact_table),
+            spec.facts[0],
+        )
+        df = self.publisher.load_current_table(fact.name)
+        d_col = date_column or fact.date_column
+        v_col = value_column or (fact.numeric_columns[0] if fact.numeric_columns else None)
+        if not d_col or not v_col:
+            raise ValueError(f"Fact '{fact.name}' lacks a date or numeric measure column for forecasting.")
+        return self.forecaster.forecast(df, date_column=d_col, value_column=v_col, horizon=horizon)
