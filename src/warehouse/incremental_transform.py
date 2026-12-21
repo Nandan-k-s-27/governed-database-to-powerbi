@@ -56,6 +56,7 @@ class IncrementalWarehouseTransformer:
         full_rebuild: bool = False,
         change_ts: str | None = None,
         soft_delete_facts: bool = True,
+        reset_history: bool = False,
     ) -> IncrementalTransformResult:
         """Apply deltas for changed source tables ONLY; untouched dims/facts stay pinned."""
         dag = WarehouseDependencyGraph(spec)
@@ -79,8 +80,25 @@ class IncrementalWarehouseTransformer:
 
         updated_tables: dict[str, pl.DataFrame] = {}
         current_dims: dict[str, pl.DataFrame] = {}
-        for d_name in dim_specs:
-            current_dims[d_name] = pl.DataFrame() if is_full else self.publisher.load_current_table(d_name)
+        has_prev_snapshot = self.publisher.current_pointer() is not None
+        for d_name, d_spec in dim_specs.items():
+            if not is_full:
+                current_dims[d_name] = self.publisher.load_current_table(d_name)
+            elif has_prev_snapshot and not reset_history and d_spec.source_table != "__generated__":
+                prev_dim = self.publisher.load_current_table(d_name)
+                if not prev_dim.is_empty():
+                    missing_keys = [
+                        k for k in (d_spec.surrogate_key, *d_spec.natural_keys)
+                        if k not in prev_dim.columns
+                    ]
+                    if missing_keys:
+                        raise ValueError(
+                            f"Cannot preserve SCD history for '{d_name}' during full_rebuild: "
+                            f"missing key columns {missing_keys}. Pass reset_history=True to discard history."
+                        )
+                current_dims[d_name] = prev_dim
+            else:
+                current_dims[d_name] = pl.DataFrame()
 
         scd2_total = 0
         rebuilt_dims: list[str] = []
@@ -112,16 +130,49 @@ class IncrementalWarehouseTransformer:
         rebuilt_facts: list[str] = []
         current_facts: dict[str, pl.DataFrame] = {}
         for f_name in fact_specs:
-            current_facts[f_name] = pl.DataFrame() if is_full else self.publisher.load_current_table(f_name)
+            current_facts[f_name] = (
+                self.publisher.load_current_table(f_name)
+                if (not is_full or (has_prev_snapshot and not reset_history))
+                else pl.DataFrame()
+            )
 
         for f_name in impacted_facts:
             f_spec = fact_specs[f_name]
             rows = source_deltas.get(f_spec.source_table, [])
             if not rows and not is_full:
                 continue
+            prev_fact = current_facts[f_name]
+            if is_full and has_prev_snapshot and not reset_history and not prev_fact.is_empty() and f_spec.natural_keys:
+                needed_sks = [
+                    dim_specs[dn].surrogate_key for dn in f_spec.foreign_keys.values() if dn in dim_specs
+                ]
+                if all(k in prev_fact.columns for k in (*f_spec.natural_keys, *needed_sks)):
+                    # Preserve historical point-in-time SK assignments for unchanged fact rows on rebuild
+                    prev_by_nk = {
+                        tuple(r.get(k) for k in f_spec.natural_keys): r for r in prev_fact.to_dicts()
+                    }
+                    check_cols = list(f_spec.numeric_columns) + list(f_spec.degenerate_columns)
+                    if f_spec.date_column:
+                        check_cols.append(f_spec.date_column)
+                    rows_to_apply: list[dict[str, Any]] = []
+                    for r in rows:
+                        nk = tuple(r.get(k) for k in f_spec.natural_keys)
+                        ex = prev_by_nk.get(nk)
+                        if ex is None:
+                            rows_to_apply.append(r)
+                        elif bool(r.get("_is_deleted", False)) != bool(ex.get("_is_deleted", False)):
+                            rows_to_apply.append(r)
+                        elif any(r.get(c) != ex.get(c) for c in check_cols):
+                            rows_to_apply.append(r)
+                    rows = rows_to_apply
+                else:
+                    prev_fact = pl.DataFrame()
+            elif is_full and has_prev_snapshot and not reset_history and not f_spec.natural_keys:
+                # Keyless facts rely on apply_fact_delta replay dedup (Bug 4)
+                pass
             new_fact_df, new_dims_map, f_stats, inf_cnt = self.fact_gen.apply_fact_delta(
                 f_spec,
-                current_facts[f_name],
+                prev_fact,
                 rows,
                 dim_specs=dim_specs,
                 dim_frames=current_dims,

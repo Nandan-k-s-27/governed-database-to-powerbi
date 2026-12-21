@@ -432,6 +432,7 @@ class TenantPipeline:
         self,
         *,
         full_rebuild: bool = True,
+        reset_history: bool = False,
         project_name: str = "AutomatedBI",
     ) -> dict[str, Any]:
         run_id = f"run_model_{uuid.uuid4().hex[:10]}"
@@ -451,7 +452,9 @@ class TenantPipeline:
                 if not df.is_empty():
                     source_deltas[tname] = df.to_dicts()
 
-        wh_res = self.warehouse.apply_source_deltas(spec, source_deltas, full_rebuild=full_rebuild)
+        wh_res = self.warehouse.apply_source_deltas(
+            spec, source_deltas, full_rebuild=full_rebuild, reset_history=reset_history
+        )
         pbip_res: PBIPBuildResult = self.pbip.generate(spec, project_name=project_name)
 
         self.lineage.record(

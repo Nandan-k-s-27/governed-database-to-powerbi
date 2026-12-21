@@ -912,3 +912,84 @@ def test_bug8_pii_primary_key_and_foreign_key_tokenized_consistently_on_cdc(
         assert r_c.rows[0]["caller_phone"] == r_u.rows[0]["phone"]
     finally:
         conn.close()
+
+
+# --- Bug 9: design_and_build_warehouse(full_rebuild=True) erases SCD2 history ---
+
+
+def test_bug9_full_rebuild_preserves_existing_scd2_dimension_history(tmp_path: Path) -> None:
+    src_db = tmp_path / "scd2_rebuild.db"
+    c = sqlite3.connect(str(src_db))
+    c.executescript(
+        """
+        CREATE TABLE customers (
+            customer_id INTEGER PRIMARY KEY,
+            city TEXT NOT NULL
+        );
+        CREATE TABLE orders (
+            order_id INTEGER PRIMARY KEY,
+            customer_id INTEGER NOT NULL,
+            order_date TEXT NOT NULL,
+            total_amount REAL NOT NULL
+        );
+        INSERT INTO customers VALUES (1, 'Bengaluru');
+        INSERT INTO orders VALUES (10, 1, '2026-01-15', 100.0);
+        """
+    )
+    c.commit()
+    c.close()
+    install_sqlite_cdc_triggers(src_db, "customers", ["customer_id"], ["customer_id", "city"])
+    install_sqlite_cdc_triggers(src_db, "orders", ["order_id"], ["order_id", "customer_id", "order_date", "total_amount"])
+
+    settings = PlatformSettings(storage_root=tmp_path / "storage")
+    pipe = TenantPipeline("t_b9", settings=settings)
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="b9",
+            tenant_id="t_b9",
+            name="B9",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        pipe.run_initial_load(conn, cdc_connector=cdc)
+        pipe.design_and_build_warehouse(full_rebuild=True, project_name="B9BI")
+        v1_dim = pipe.publisher.load_current_table("DimCustomer")
+        assert v1_dim.height == 2  # Unknown + customer 1 (Bengaluru)
+
+        w = sqlite3.connect(str(src_db))
+        w.execute("UPDATE customers SET city = 'Hyderabad' WHERE customer_id = 1")
+        w.commit()
+        w.close()
+
+        sync = pipe.run_cdc_sync(conn, cdc)
+        assert sync["warehouse_update"]["scd2_new_versions"] == 1
+        before_rebuild = pipe.publisher.load_current_table("DimCustomer")
+        assert before_rebuild.height == 3  # Unknown + v1 Bengaluru (closed) + v2 Hyderabad (current)
+        before_fact_sk = pipe.publisher.load_current_table("FactOrder")["customer_sk"][0]
+
+        # Rebuilding the warehouse MUST preserve all 3 SCD2 dimension rows and historical fact SK!
+        pipe.design_and_build_warehouse(full_rebuild=True, project_name="B9BI")
+        after_rebuild = pipe.publisher.load_current_table("DimCustomer")
+        assert after_rebuild.height == 3
+        c1_rows = after_rebuild.filter(pl.col("customer_id") == 1).sort("version_number").to_dicts()
+        assert [(r["city"], r["is_current"]) for r in c1_rows] == [
+            ("Bengaluru", False),
+            ("Hyderabad", True),
+        ]
+        after_fact_sk = pipe.publisher.load_current_table("FactOrder")["customer_sk"][0]
+        assert after_fact_sk == before_fact_sk
+
+        # Incompatible dimension key change without reset_history=True must fail loudly
+        spec = pipe.load_star_schema_spec()
+        bad_spec = spec.model_copy(deep=True)
+        for d in bad_spec.dimensions:
+            if d.name == "DimCustomer":
+                d.natural_keys = ["new_customer_key"]
+        with pytest.raises(ValueError, match="history"):
+            pipe.warehouse.apply_source_deltas(bad_spec, {"customers": [{"customer_id": 1, "city": "Hyderabad"}]}, full_rebuild=True)
+    finally:
+        conn.close()
