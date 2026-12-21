@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, URL
 
 from .base_connector import CDCCapability
 from .sqlalchemy_connector import SQLAlchemyBaseConnector
+
+
+_SAFE_SLOT_RE = re.compile(r"^[a-zA-Z0-9_]+$")
+_PG_LSN_RE = re.compile(r"^[0-9a-fA-F]+/[0-9a-fA-F]+$")
 
 
 class PostgresConnector(SQLAlchemyBaseConnector):
@@ -45,6 +50,30 @@ class PostgresConnector(SQLAlchemyBaseConnector):
 
     def _version_query(self) -> str:
         return "SELECT version()"
+
+    def advance_replication_slot(self, slot_name: str, upto_lsn: str) -> str:
+        """Advance a logical replication slot on a dedicated non-read-only transaction."""
+        if not _SAFE_SLOT_RE.match(slot_name):
+            raise ValueError(f"Invalid PostgreSQL replication slot name: {slot_name!r}")
+        cleaned_lsn = upto_lsn.strip()
+        if not _PG_LSN_RE.match(cleaned_lsn):
+            raise ValueError(f"Invalid PostgreSQL LSN: {upto_lsn!r}")
+        with self.engine.connect() as conn:
+            tx = conn.begin()
+            try:
+                conn.execute(text("SET LOCAL default_transaction_read_only = off"))
+                row = conn.execute(
+                    text(
+                        "SELECT end_lsn::text AS end_lsn "
+                        "FROM pg_replication_slot_advance(:slot_name, CAST(:upto_lsn AS pg_lsn))"
+                    ),
+                    {"slot_name": slot_name, "upto_lsn": cleaned_lsn},
+                ).fetchone()
+                tx.commit()
+            except Exception:
+                tx.rollback()
+                raise
+        return str(row[0]) if row and row[0] is not None else cleaned_lsn
 
     def _estimate_table_stats(
         self, conn: Connection, schema_name: str, table_name: str

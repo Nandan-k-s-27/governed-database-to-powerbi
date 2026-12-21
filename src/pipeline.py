@@ -479,6 +479,34 @@ class TenantPipeline:
                     metadata=lineage_meta["metadata"],
                 )
 
+        # Advance shared replication slot ONLY after all durable commits, and only as far as
+        # the slowest table sharing this connector/slot has durably committed.
+        advance_fn = getattr(cdc_connector, "advance_slot", None)
+        if callable(advance_fn) and discovered:
+            all_cps = [
+                c for c in self.checkpoints.list_all()
+                if c.connector_id == cdc_connector.connector_id
+            ]
+            cp_by_table = {c.table_id: c for c in all_cps}
+            slot_table_ids = set(cp_by_table.keys()) | {
+                f"{connector.config.connection_id}::{t.table_id}" for t in discovered
+            }
+            slot_positions: list[str] = []
+            can_advance = True
+            for tid in slot_table_ids:
+                rec = cp_by_table.get(tid)
+                if (
+                    rec is None
+                    or rec.last_committed_position is None
+                    or rec.processing_status in ("RESNAPSHOT_REQUIRED", "RESNAPSHOT_IN_PROGRESS")
+                ):
+                    can_advance = False
+                    break
+                slot_positions.append(rec.last_committed_position)
+            if can_advance and slot_positions:
+                min_pos = min(slot_positions, key=cdc_connector.position_sort_key)
+                advance_fn(min_pos)
+
         if wh_res is not None:
             self.lineage.record(
                 run_id=run_id, source_ref=f"processed:{sorted(deltas_for_wh)}",

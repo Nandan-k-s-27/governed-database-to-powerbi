@@ -100,13 +100,45 @@ class PostgresCDCConnector(BaseCDCConnector):
             {"slot_name": self.slot_name, "max_changes": int(batch_size)},
         )
         events = self._parse_wal2json_rows(table, rows, norm_from)
-        end_pos = rows[-1]["lsn"] if rows else (norm_from or self.capture_current_position())
+        if rows:
+            max_row_lsn = max((str(r["lsn"]) for r in rows), key=self.position_sort_key)
+            if norm_from and self.position_sort_key(max_row_lsn) < self.position_sort_key(norm_from):
+                end_pos = norm_from
+            else:
+                end_pos = max_row_lsn
+        else:
+            end_pos = norm_from or self.capture_current_position()
         return CDCBatchFetch(
             events=events,
             start_position=norm_from,
             end_position=str(end_pos),
             has_more=(len(rows) >= batch_size),
         )
+
+    def advance_slot(self, upto_lsn: str) -> str:
+        """Advance slot forward to upto_lsn (never backwards). Call only after durable commit."""
+        target = self.normalize_position(upto_lsn)
+        parse_pg_lsn(target)
+        rows = self.db.execute_read_only(
+            """
+            SELECT slot_name, wal_status, confirmed_flush_lsn::text AS flush_lsn
+            FROM pg_replication_slots
+            WHERE slot_name = :slot_name
+            """,
+            {"slot_name": self.slot_name},
+        )
+        if not rows:
+            raise SourceLogExpiredError(
+                f"PostgreSQL replication slot '{self.slot_name}' is missing."
+            )
+        cur_flush = rows[0].get("flush_lsn")
+        if cur_flush is not None:
+            cur_norm = self.normalize_position(str(cur_flush))
+            if self.position_sort_key(target) <= self.position_sort_key(cur_norm):
+                return cur_norm
+        elif target == "0/0":
+            return target
+        return self.db.advance_replication_slot(self.slot_name, target)
 
     def _parse_wal2json_rows(
         self,
@@ -115,7 +147,7 @@ class PostgresCDCConnector(BaseCDCConnector):
         from_position: str | None,
     ) -> list[CDCEvent]:
         table_id = f"{self.db.config.connection_id}::{table.table_id}"
-        from_key = self.position_sort_key(from_position) if from_position else None
+        from_key = self.position_sort_key(from_position) if from_position is not None else None
         events: list[CDCEvent] = []
         seq = 0
         for row in rows:
@@ -126,14 +158,29 @@ class PostgresCDCConnector(BaseCDCConnector):
             raw_data = row.get("data")
             try:
                 doc = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
-            except Exception:
-                continue
-            for ch in doc.get("change", []):
+            except Exception as exc:
+                raise ValueError(
+                    f"Unparseable PostgreSQL CDC payload at LSN {lsn} (slot '{self.slot_name}'): {exc}"
+                ) from exc
+            if not isinstance(doc, dict) or not isinstance(doc.get("change"), list):
+                raise ValueError(
+                    f"Unsupported PostgreSQL CDC payload format at LSN {lsn} "
+                    f"(expected wal2json v1 JSON object with 'change' list; got {type(doc).__name__})."
+                )
+            for ch in doc["change"]:
+                if not isinstance(ch, dict):
+                    raise ValueError(
+                        f"Invalid wal2json change entry at LSN {lsn}: expected dict, got {type(ch).__name__}."
+                    )
                 if ch.get("schema") != table.schema_name or ch.get("table") != table.table_name:
                     continue
-                op = _WAL2JSON_OP.get(str(ch.get("kind", "")).lower())
+                raw_kind = ch.get("kind")
+                op = _WAL2JSON_OP.get(str(raw_kind or "").lower())
                 if op is None:
-                    continue
+                    raise ValueError(
+                        f"Unsupported wal2json operation {raw_kind!r} at LSN {lsn} "
+                        f"on {table.schema_name}.{table.table_name}."
+                    )
                 after = (
                     dict(zip(ch.get("columnnames", []), ch.get("columnvalues", [])))
                     if op in ("INSERT", "UPDATE")

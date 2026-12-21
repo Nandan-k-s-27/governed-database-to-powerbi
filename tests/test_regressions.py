@@ -1794,3 +1794,102 @@ def test_bug19_postgres_position_zero_normalized_for_lsn_sort_and_merge(tmp_path
         assert proc_df["_cdc_pos"][0] == "0/0"
     finally:
         sconn.close()
+
+
+# --- Bug 20: Postgres slot peek-only / multi-table advance / unparseable or pgoutput rows ---
+
+
+def test_bug20_postgres_slot_advance_after_commit_and_rejects_unparseable_rows(tmp_path: Path) -> None:
+    from src.cdc.postgres_cdc import PostgresCDCConnector
+    from src.connectors import PostgresConnector
+    from src.connectors.base_connector import DiscoveredColumn, DiscoveredTable
+
+    pg_db = PostgresConnector(
+        ConnectionConfig(connection_id="pg20", tenant_id="t_b20", name="pg", dialect="postgresql", database_name="db")
+    )
+    pg = PostgresCDCConnector(pg_db, slot_name="shared_slot")
+    tbl = DiscoveredTable(
+        database_name="db", schema_name="public", table_name="orders",
+        columns=[DiscoveredColumn(name="id", ordinal_position=0, data_type="INT", is_primary_key=True)],
+        primary_keys=["id"],
+    )
+
+    # 1. pgoutput text, malformed JSON, non-wal2json-v1 dict, and unknown kind must ALL raise ValueError
+    for bad_data in (
+        "table public.orders: INSERT: id[integer]:1",
+        "{not json",
+        '{"action":"I","schema":"public","table":"orders"}',
+        '{"change":[{"kind":"truncate","schema":"public","table":"orders"}]}',
+    ):
+        with pytest.raises(ValueError):
+            pg._parse_wal2json_rows(tbl, [{"lsn": "0/2000", "xid": "1", "data": bad_data}], from_position="0/1000")
+
+    # 2. advance_slot exists, never moves backwards, and calls dedicated non-RO connector method
+    advanced_calls: list[tuple[str, str]] = []
+    pg_db.execute_read_only = lambda sql, params=None: [{"slot_name": "shared_slot", "wal_status": "reserved", "flush_lsn": "0/1500"}]  # type: ignore[method-assign]
+    pg_db.advance_replication_slot = lambda slot, lsn: (advanced_calls.append((slot, lsn)) or lsn)  # type: ignore[attr-defined]
+    assert hasattr(pg, "advance_slot")
+    assert pg.advance_slot("0/1000") == "0/1500"
+    assert advanced_calls == []
+    assert pg.advance_slot("0/2000") == "0/2000"
+    assert advanced_calls == [("shared_slot", "0/2000")]
+
+    # 3. Pipeline advances slot ONLY after durable commit, and only to min LSN across ALL tables sharing slot
+    src_db = tmp_path / "b20.db"
+    wc = sqlite3.connect(str(src_db))
+    wc.executescript(
+        """
+        CREATE TABLE orders (id INTEGER PRIMARY KEY, amt REAL);
+        CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER);
+        INSERT INTO orders VALUES (1, 10.0);
+        INSERT INTO items VALUES (1, 5);
+        """
+    )
+    wc.commit()
+    wc.close()
+    sconn = create_connector(ConnectionConfig(
+        connection_id="b20s", tenant_id="t_b20p", name="s", dialect="sqlite", database_name=str(src_db), read_only=True
+    ))
+    try:
+        pipe = TenantPipeline("t_b20p", settings=PlatformSettings(storage_root=tmp_path / "s"))
+        pg_pipe_db = PostgresConnector(
+            ConnectionConfig(connection_id="b20s", tenant_id="t_b20p", name="pg", dialect="postgresql", database_name="db")
+        )
+        order_log: list[str] = []
+        pg_pipe_db.execute_read_only = lambda sql, params=None: (  # type: ignore[method-assign]
+            [{"slot_name": "shared_slot", "wal_status": "reserved", "flush_lsn": "0/1000"}]
+            if "pg_replication_slots" in sql
+            else (
+                [
+                    {"lsn": "0/2000", "xid": "1", "data": '{"change":[{"kind":"insert","schema":"main","table":"orders","columnnames":["id","amt"],"columnvalues":[2,20.0]}]}'},
+                    {"lsn": "0/3000", "xid": "2", "data": '{"change":[{"kind":"insert","schema":"main","table":"orders","columnnames":["id","amt"],"columnvalues":[3,30.0]}]}'},
+                ]
+            )
+        )
+        pg_pipe_db.advance_replication_slot = lambda slot, lsn: (order_log.append(f"advance:{lsn}") or lsn)  # type: ignore[attr-defined]
+        pg_cdc = PostgresCDCConnector(pg_pipe_db, slot_name="shared_slot")
+        pg_cdc.capture_current_position = lambda: "0/1000"  # type: ignore[method-assign]
+
+        pipe.run_initial_load(sconn, cdc_connector=pg_cdc)
+        # Simulate items lagging at 0/1000 (failed during extract) while orders reaches 0/3000
+        orig_extract = pg_cdc.extract_changes
+
+        def _extract(t, fp, batch_size=5000):
+            if t.table_name == "items":
+                raise RuntimeError("items temporary failure")
+            return orig_extract(t, fp, batch_size=batch_size)
+
+        pg_cdc.extract_changes = _extract  # type: ignore[method-assign]
+        res1 = pipe.run_cdc_sync(sconn, pg_cdc)
+        assert "items" in res1["failed_tables"]
+        assert order_log == []  # must NOT advance past lagging items at 0/1000!
+
+        # Now both advance cleanly to 0/3000 -> slot advances after checkpoint commit
+        pg_cdc.extract_changes = orig_extract  # type: ignore[method-assign]
+        orig_finalize = None
+        pipe.run_cdc_sync(sconn, pg_cdc)
+        assert order_log == ["advance:0/3000"]
+        assert pipe.checkpoints.get(pg_cdc.connector_id, "b20s::main.orders").last_committed_position == "0/3000"
+        assert pipe.checkpoints.get(pg_cdc.connector_id, "b20s::main.items").last_committed_position == "0/3000"
+    finally:
+        sconn.close()
