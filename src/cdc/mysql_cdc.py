@@ -90,7 +90,9 @@ class MySQLCDCConnector(BaseCDCConnector):
                 "MySQL binlog row streaming requires installing the 'mysql-replication' optional "
                 "extra and supplying a BinlogStreamProvider (e.g., pymysqlreplication wrapper)."
             )
-        start_pos = from_position or self.capture_current_position()
+        # Capture binlog tip BEFORE reading so concurrent writes during read_events are never skipped.
+        upper_pos = self.capture_current_position()
+        start_pos = from_position or upper_pos
         log_file, log_pos = parse_binlog_position(start_pos)
         raw_events = self.stream_provider.read_events(
             schema_name=table.schema_name,
@@ -100,7 +102,12 @@ class MySQLCDCConnector(BaseCDCConnector):
             batch_size=batch_size,
         )
         events = expand_pk_change_events(raw_events, table.primary_keys)
-        end_pos = events[-1].source_position if events else start_pos
+        if events:
+            end_pos = max((e.source_position for e in events), key=self.position_sort_key)
+        elif self.position_sort_key(upper_pos) > self.position_sort_key(start_pos):
+            end_pos = upper_pos
+        else:
+            end_pos = start_pos
         return CDCBatchFetch(
             events=events,
             start_position=start_pos,

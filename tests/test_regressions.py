@@ -726,6 +726,7 @@ def test_bug7_pk_change_update_deletes_old_key_and_inserts_new_key_all_connector
         stream_provider=_FakeMySQLProvider(),
     )
     my.check_log_retention = lambda table, last_position: True  # type: ignore[method-assign]
+    my.capture_current_position = lambda: "mysql-bin.000001:200"  # type: ignore[method-assign]
     my_fetch = my.extract_changes(ss_tbl.model_copy(update={"schema_name": "db"}), "mysql-bin.000001:100", batch_size=1)
     assert [(e.operation, e.primary_key) for e in my_fetch.events] == [
         ("DELETE", {"id": 1}),
@@ -2114,3 +2115,61 @@ def test_bug23_sqlserver_change_tracking_pages_on_version_and_primary_key() -> N
     )
     with pytest.raises(ValueError, match="SYS_CHANGE_OPERATION"):
         ss.extract_changes(tbl, "5", batch_size=2)
+
+
+# --- Bug 24: MySQL position stalls when a binlog range has no events for a table ---
+
+
+def test_bug24_mysql_advances_position_on_empty_binlog_range_without_race() -> None:
+    from src.cdc.mysql_cdc import MySQLCDCConnector
+    from src.connectors import MySQLConnector
+    from src.connectors.base_connector import DiscoveredColumn, DiscoveredTable
+
+    call_order: list[str] = []
+
+    class _QuietProvider:
+        def read_events(self, *, schema_name, table_name, log_file, log_pos, batch_size):
+            call_order.append(f"read:{log_file}:{log_pos}")
+            return []
+
+    my_db = MySQLConnector(
+        ConnectionConfig(connection_id="my24", tenant_id="t_b24", name="my", dialect="mysql", database_name="db")
+    )
+    tip = {"pos": ("mysql-bin.000005", 420)}
+
+    def _fake_sql(sql, params=None):
+        if "SHOW BINARY LOGS" in sql:
+            return [{"Log_name": "mysql-bin.000003"}, {"Log_name": "mysql-bin.000005"}]
+        if "SHOW BINARY LOG STATUS" in sql or "SHOW MASTER STATUS" in sql:
+            call_order.append(f"tip:{tip['pos'][0]}:{tip['pos'][1]}")
+            return [{"File": tip["pos"][0], "Position": tip["pos"][1]}]
+        raise AssertionError(f"Unexpected SQL: {sql}")
+
+    my_db.execute_read_only = _fake_sql  # type: ignore[method-assign]
+    my = MySQLCDCConnector(my_db, stream_provider=_QuietProvider())
+    tbl = DiscoveredTable(
+        database_name="db", schema_name="db", table_name="quiet_tbl",
+        columns=[DiscoveredColumn(name="id", ordinal_position=0, data_type="INT", is_primary_key=True)],
+        primary_keys=["id"],
+    )
+
+    # Quiet table at mysql-bin.000003:100 must advance to tip captured BEFORE read_events
+    fetch = my.extract_changes(tbl, "mysql-bin.000003:100", batch_size=100)
+    assert fetch.events == []
+    assert fetch.has_more is False
+    assert fetch.end_position == "mysql-bin.000005:420"
+    assert call_order == ["tip:mysql-bin.000005:420", "read:mysql-bin.000003:100"]
+
+    # After mysql-bin.000003 is purged, the advanced checkpoint passes retention cleanly!
+    my_db.execute_read_only = lambda sql, params=None: (  # type: ignore[method-assign]
+        [{"Log_name": "mysql-bin.000005"}]
+        if "SHOW BINARY LOGS" in sql
+        else [{"File": "mysql-bin.000005", "Position": 500}]
+    )
+    assert my.check_log_retention(tbl, fetch.end_position) is True
+
+    # Never move backwards if reported tip is behind start_pos
+    tip["pos"] = ("mysql-bin.000002", 10)
+    my_db.execute_read_only = _fake_sql  # type: ignore[method-assign]
+    fetch_no_back = my.extract_changes(tbl, "mysql-bin.000003:100", batch_size=100)
+    assert fetch_no_back.end_position == "mysql-bin.000003:100"
