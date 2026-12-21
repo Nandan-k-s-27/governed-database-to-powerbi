@@ -1074,3 +1074,93 @@ def test_bug10_keyless_table_is_isolated_and_reported_without_aborting_other_tab
         assert "table_sync_failed" in recent_actions
     finally:
         conn.close()
+
+
+# --- Bug 11: Mixed int/float/text crashes full load; CDC text turns numeric col to string ---
+
+
+def test_bug11_mixed_types_quarantined_and_schema_unified_across_chunks_and_cdc(
+    tmp_path: Path,
+) -> None:
+    src_db = tmp_path / "mixed_types.db"
+    c = sqlite3.connect(str(src_db))
+    c.executescript(
+        """
+        CREATE TABLE metrics (
+            id INTEGER PRIMARY KEY,
+            amount REAL,
+            qty INTEGER
+        );
+        INSERT INTO metrics VALUES (1, 10, 2);
+        INSERT INTO metrics VALUES (2, 2.5, 4);
+        INSERT INTO metrics VALUES (3, 'bad_amount', 5);
+        INSERT INTO metrics VALUES (4, 15.0, 'bad_qty');
+        INSERT INTO metrics VALUES (5, 20, 3);
+        """
+    )
+    c.commit()
+    c.close()
+    install_sqlite_cdc_triggers(src_db, "metrics", ["id"], ["id", "amount", "qty"])
+
+    settings = PlatformSettings(storage_root=tmp_path / "storage")
+    pipe = TenantPipeline("t_b11", settings=settings)
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="b11",
+            tenant_id="t_b11",
+            name="B11",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        # batch_size=1 forces cross-chunk unification (chunk 1 int 10, chunk 2 float 2.5, chunk 3 str 'bad_amount')
+        init_res = pipe.run_initial_load(conn, cdc_connector=cdc, batch_size=1)
+        assert init_res["tables_loaded"] == 1
+
+        proc_df = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("metrics"))
+        assert proc_df.height == 3
+        assert sorted(proc_df["id"].to_list()) == [1, 2, 5]
+        assert proc_df.schema["amount"] == pl.Float64
+        assert proc_df.schema["qty"] == pl.Int64
+
+        q_files = list(pipe.paths.quarantine_table_dir("metrics").glob("*.parquet"))
+        assert len(q_files) >= 1
+        q_df = pipe.reader.read_directory_polars(pipe.paths.quarantine_table_dir("metrics"))
+        assert q_df.height == 2
+
+        # CDC text arriving into numeric column MUST be quarantined/DLQ'd and MUST NOT turn column to String!
+        w = sqlite3.connect(str(src_db))
+        w.execute("INSERT INTO metrics VALUES (6, 'oops_text', 1)")
+        w.execute("INSERT INTO metrics VALUES (7, 30.25, 8)")
+        w.commit()
+        w.close()
+
+        sync = pipe.run_cdc_sync(conn, cdc)
+        assert sync["events"]["inserts"] == 1
+        after_df = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("metrics"))
+        assert after_df.schema["amount"] == pl.Float64
+        assert after_df.schema["qty"] == pl.Int64
+        assert sorted(after_df["id"].to_list()) == [1, 2, 5, 7]
+        assert len(pipe.dlq.list_open()) == 1
+
+        # Direct IncrementalMergeEngine call with text into numeric column must fail loudly, not stringify
+        from src.cdc import CDCEvent, make_event_id
+
+        bad_ev = CDCEvent(
+            event_id=make_event_id(
+                tenant_id="t_b11", connection_id="b11", table_id="b11::main.metrics",
+                source_position="99", operation="INSERT", primary_key={"id": 99},
+            ),
+            tenant_id="t_b11", database_id=str(src_db), connection_id="b11",
+            table_name="metrics", table_id="b11::main.metrics",
+            primary_key={"id": 99}, operation="INSERT",
+            after_image={"id": 99, "amount": "still_bad", "qty": 1},
+            source_position="99", event_timestamp="2026-02-01T00:00:00Z",
+        )
+        with pytest.raises(ValueError, match="amount"):
+            pipe.merge.apply_cdc_events("metrics", [bad_ev], batch_id="bad99", primary_keys=["id"])
+    finally:
+        conn.close()

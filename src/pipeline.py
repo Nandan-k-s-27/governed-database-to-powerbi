@@ -32,6 +32,7 @@ from src.powerbi import PBIPBuildResult, PBIPGenerator
 from src.processing import DuckDBEngine, IncrementalMergeEngine
 from src.quality import DataQualityEngine, QualityRule, QuarantineStore, Reconciler
 from src.storage import ParquetCompactor, ParquetReader, ParquetWriter
+from src.storage.parquet_writer import coerce_rows_to_arrow_types, sql_type_to_arrow
 from src.warehouse import IncrementalTransformResult, IncrementalWarehouseTransformer, WarehouseSnapshotPublisher
 
 
@@ -161,7 +162,9 @@ class TenantPipeline:
                 lr.source_row_count if lr.source_row_count is not None else lr.row_count
             )
             rec = Reconciler.reconcile_snapshot(
-                expected_source_count, len(dq_out.valid_rows), len(dq_out.invalid_rows)
+                expected_source_count,
+                len(dq_out.valid_rows),
+                len(dq_out.invalid_rows) + lr.quarantined_count,
             )
             if not rec.balanced:
                 raise RuntimeError(rec.message)
@@ -324,6 +327,43 @@ class TenantPipeline:
                             )
                             # Checkpoint intentionally NOT advanced!
                             break
+
+                        # Enforce source metadata schema types on CDC payloads (quarantine/DLQ mismatches)
+                        gov_meta_cols = {
+                            c["column_name"]: c for c in self.registry.get_columns(table_id)
+                        }
+                        cdc_type_map = {
+                            c.name: dt
+                            for c in tbl.columns
+                            if (dt := sql_type_to_arrow(c.data_type)) is not None
+                            and gov_meta_cols.get(c.name, {}).get("policy_action") not in ("TOKENIZE", "DROP")
+                            and gov_meta_cols.get(c.name, {}).get("classification") not in ("PII", "PCI", "PHI", "RESTRICTED")
+                        }
+                        if cdc_type_map:
+                            typed_events = []
+                            type_bad_events = []
+                            for ev in gov_events:
+                                if ev.operation == "DELETE" or ev.after_image is None:
+                                    typed_events.append(ev)
+                                    continue
+                                ok_rows, bad_rows = coerce_rows_to_arrow_types([ev.after_image], cdc_type_map)
+                                if bad_rows:
+                                    type_bad_events.append((ev, bad_rows[0]["_dq_failed_rules"]))
+                                else:
+                                    typed_events.append(ev.model_copy(update={"after_image": ok_rows[0]}))
+                            for be, reason_json in type_bad_events:
+                                self.dlq.enqueue(
+                                    batch_id=res.batch_id, table_id=table_id, event_id=be.event_id,
+                                    error_type="SchemaTypeMismatch", error_message=f"Type mismatch: {reason_json}",
+                                    payload=be.model_dump(),
+                                )
+                            if type_bad_events:
+                                self.audit.log(
+                                    actor="pipeline_cdc", role="DATA_ENGINEER", layer="quality",
+                                    action="invalid_cdc_events_dlq", resource=table_id, status="DEAD_LETTERED",
+                                    details={"count": len(type_bad_events), "batch_id": res.batch_id, "reason": "SchemaTypeMismatch"},
+                                )
+                            gov_events = typed_events
 
                         # Build minimal delta rows for incremental star-schema update
                         delta_rows = deltas_for_wh.setdefault(tbl.table_name, [])

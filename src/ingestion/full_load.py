@@ -14,9 +14,14 @@ from src.config.settings import BatchSettings, TenantPaths
 from src.connectors.base_connector import BaseConnector, DiscoveredTable
 from src.connectors.sqlalchemy_connector import SQLAlchemyBaseConnector
 from src.metadata.metadata_registry import MetadataRegistry
+from src.quality.quarantine import QuarantineStore
 from src.quality.reconciliation import Reconciler
 from src.storage.manifests import BatchManifest, ManifestFileEntry, ManifestStore
-from src.storage.parquet_writer import ParquetWriter
+from src.storage.parquet_writer import (
+    ParquetWriter,
+    coerce_rows_to_arrow_types,
+    sql_type_to_arrow,
+)
 from .extraction_planner import ExtractionPlanner
 from .snapshot_manager import SnapshotManager
 
@@ -28,6 +33,7 @@ class TableLoadResult(BaseModel):
     manifest_id: str
     row_count: int
     source_row_count: int | None = None
+    quarantined_count: int = 0
     chunk_count: int
     files: list[str] = Field(default_factory=list)
     snapshot_position: str | None = None
@@ -69,6 +75,7 @@ class FullLoadEngine:
         )
         self.batch_manager = BatchManager(control_plane, tenant_paths.tenant_id)
         self.manifests = ManifestStore(tenant_paths.raw_manifests)
+        self.quarantine = QuarantineStore(tenant_paths, parquet_writer=self.writer)
         self.planner = ExtractionPlanner()
         self.snapshot_mgr = SnapshotManager(connector)
 
@@ -140,8 +147,14 @@ class FullLoadEngine:
 
         entries: list[ManifestFileEntry] = []
         total_rows = 0
+        total_quarantined = 0
         total_bytes = 0
         chunk_idx = 0
+        type_map = {
+            c.name: dt
+            for c in table.columns
+            if (dt := sql_type_to_arrow(c.data_type)) is not None
+        }
 
         try:
             if isinstance(self.connector, SQLAlchemyBaseConnector):
@@ -164,10 +177,19 @@ class FullLoadEngine:
 
             for rows in it:
                 chunk_idx += 1
+                valid_chunk, bad_chunk = coerce_rows_to_arrow_types(rows, type_map)
+                if bad_chunk:
+                    self.quarantine.write_quarantined(
+                        table.table_name, f"{batch_id}_c{chunk_idx:05d}", bad_chunk
+                    )
+                    total_quarantined += len(bad_chunk)
+                if not valid_chunk:
+                    continue
                 part_path = out_dir / f"part-{chunk_idx:05d}.parquet"
                 w_res = self.writer.write_rows(
-                    rows,
+                    valid_chunk,
                     part_path,
+                    column_types=type_map or None,
                     layer="raw_snapshot",
                     table_name=table.table_name,
                     batch_id=batch_id,
@@ -189,7 +211,7 @@ class FullLoadEngine:
                 source_count = self.connector.count_table_rows(
                     table.schema_name, table.table_name, conn=snap_conn
                 )
-                rec = Reconciler.reconcile_snapshot(source_count, total_rows, 0)
+                rec = Reconciler.reconcile_snapshot(source_count, total_rows, total_quarantined)
                 if not rec.balanced:
                     raise RuntimeError(rec.message)
 
@@ -212,6 +234,7 @@ class FullLoadEngine:
                     "primary_keys": table.primary_keys,
                     "columns": cols,
                     "source_row_count": source_count,
+                    "quarantined_count": total_quarantined,
                 },
             )
             m_path = self.manifests.write(manifest)
@@ -232,6 +255,7 @@ class FullLoadEngine:
                 manifest_id=manifest_id,
                 row_count=total_rows,
                 source_row_count=source_count,
+                quarantined_count=total_quarantined,
                 chunk_count=chunk_idx,
                 files=[e.path for e in entries],
                 snapshot_position=snapshot_position,

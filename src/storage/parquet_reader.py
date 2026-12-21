@@ -44,7 +44,7 @@ class ParquetReader:
         tables = [pq.read_table(str(f), columns=columns) for f in files]
         if len(tables) == 1:
             return tables[0]
-        return pa.concat_tables(tables, promote_options="default")
+        return pa.concat_tables(tables, promote_options="permissive")
 
     def read_directory_polars(
         self, directory: Path, columns: list[str] | None = None

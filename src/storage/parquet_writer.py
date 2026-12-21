@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import decimal
 import hashlib
+import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -34,7 +37,104 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def rows_to_arrow_table(rows: list[dict[str, Any]], schema: pa.Schema | None = None) -> pa.Table:
+def sql_type_to_arrow(data_type: str | None) -> pa.DataType | None:
+    """Map source SQL column type declarations to canonical Arrow types (None = leave unforced)."""
+    if not data_type:
+        return None
+    dt = data_type.strip().upper().split("(", 1)[0].strip()
+    if not dt or dt in ("ANY", "NULL", "NONE", "VARIANT", "OBJECT"):
+        return None
+    if any(tok in dt for tok in ("DATE", "TIME")):
+        return None
+    if any(tok in dt for tok in ("BOOL", "BIT")):
+        return pa.bool_()
+    if any(tok in dt for tok in ("REAL", "FLOAT", "DOUBLE", "NUMERIC", "DECIMAL", "MONEY", "NUMBER")):
+        return pa.float64()
+    if "INT" in dt or "SERIAL" in dt:
+        return pa.int64()
+    if any(tok in dt for tok in ("BLOB", "BYTEA", "BINARY", "VARBINARY", "IMAGE")):
+        return pa.binary()
+    if any(tok in dt for tok in ("TEXT", "CHAR", "CLOB", "STRING", "UUID", "JSON")):
+        return pa.string()
+    return None
+
+
+def _coerce_scalar_to_arrow(val: Any, dtype: pa.DataType) -> tuple[bool, Any]:
+    if val is None:
+        return True, None
+    if pa.types.is_int64(dtype):
+        if isinstance(val, bool):
+            return False, val
+        if isinstance(val, int):
+            return True, val
+        if isinstance(val, float):
+            if math.isfinite(val) and val.is_integer():
+                return True, int(val)
+            return False, val
+        if isinstance(val, decimal.Decimal):
+            if val.is_finite() and val == val.to_integral_value():
+                return True, int(val)
+            return False, val
+        return False, val
+    if pa.types.is_float64(dtype):
+        if isinstance(val, bool):
+            return False, val
+        if isinstance(val, (int, float, decimal.Decimal)):
+            return True, float(val)
+        return False, val
+    if pa.types.is_boolean(dtype):
+        if isinstance(val, bool):
+            return True, val
+        if isinstance(val, int) and val in (0, 1):
+            return True, bool(val)
+        return False, val
+    if pa.types.is_binary(dtype):
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            return True, bytes(val)
+        return False, val
+    if pa.types.is_string(dtype):
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            return False, val
+        return True, str(val)
+    return True, val
+
+
+def coerce_rows_to_arrow_types(
+    rows: list[dict[str, Any]],
+    type_map: dict[str, pa.DataType],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate/coerce rows against source-derived Arrow types; quarantine incompatible rows."""
+    if not type_map or not rows:
+        return list(rows), []
+    valid_rows: list[dict[str, Any]] = []
+    bad_rows: list[dict[str, Any]] = []
+    now = utc_now_iso()
+    for row in rows:
+        coerced = dict(row)
+        reasons: list[str] = []
+        for col, dtype in type_map.items():
+            if col not in row:
+                continue
+            ok, new_val = _coerce_scalar_to_arrow(row[col], dtype)
+            if ok:
+                coerced[col] = new_val
+            else:
+                reasons.append(f"schema_type:{col}({dtype})")
+        if reasons:
+            bad = dict(row)
+            bad["_dq_failed_rules"] = json.dumps(sorted(reasons))
+            bad["_dq_quarantined_at"] = now
+            bad_rows.append(bad)
+        else:
+            valid_rows.append(coerced)
+    return valid_rows, bad_rows
+
+
+def rows_to_arrow_table(
+    rows: list[dict[str, Any]],
+    schema: pa.Schema | None = None,
+    column_types: dict[str, pa.DataType] | None = None,
+) -> pa.Table:
     """Convert row dicts directly to PyArrow Table preserving types where possible."""
     if schema is not None:
         if not rows:
@@ -42,7 +142,25 @@ def rows_to_arrow_table(rows: list[dict[str, Any]], schema: pa.Schema | None = N
         # Normalize columns matching target schema without silently dropping extra fields
         return pa.Table.from_pylist(rows, schema=schema)
     if not rows:
+        if column_types:
+            return pa.schema([(c, t) for c, t in column_types.items()]).empty_table()
         return pa.table({})
+    if column_types:
+        cols: list[str] = []
+        seen: set[str] = set()
+        for r in rows:
+            for k in r.keys():
+                if k not in seen:
+                    seen.add(k)
+                    cols.append(k)
+        arrays: list[pa.Array] = []
+        for col in cols:
+            vals = [r.get(col) for r in rows]
+            if col in column_types:
+                arrays.append(pa.array(vals, type=column_types[col]))
+            else:
+                arrays.append(pa.array(vals))
+        return pa.Table.from_arrays(arrays, names=cols)
     return pa.Table.from_pylist(rows)
 
 
@@ -179,6 +297,11 @@ class ParquetWriter:
         rows: list[dict[str, Any]],
         target_path: Path,
         schema: pa.Schema | None = None,
+        column_types: dict[str, pa.DataType] | None = None,
         **kwargs: Any,
     ) -> ParquetWriteResult:
-        return self.write_table(rows_to_arrow_table(rows, schema=schema), target_path, **kwargs)
+        return self.write_table(
+            rows_to_arrow_table(rows, schema=schema, column_types=column_types),
+            target_path,
+            **kwargs,
+        )

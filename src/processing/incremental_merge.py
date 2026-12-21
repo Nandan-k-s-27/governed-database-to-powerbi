@@ -42,6 +42,42 @@ def _pk_tuple(row: dict[str, Any], pk_cols: list[str]) -> tuple[Any, ...]:
     return tuple(row.get(k) for k in pk_cols)
 
 
+def _validate_merge_schema(existing_schema: dict[str, pl.DataType], rows: list[dict[str, Any]]) -> None:
+    """Prevent CDC values from silently widening numeric/bool/binary columns to String."""
+    if not existing_schema or not rows:
+        return
+    for col, dtype in existing_schema.items():
+        if col.startswith("_"):
+            continue
+        is_num = dtype.is_numeric()
+        is_bool = dtype == pl.Boolean
+        is_bin = dtype == pl.Binary
+        if not (is_num or is_bool or is_bin):
+            continue
+        for r in rows:
+            val = r.get(col)
+            if val is None:
+                continue
+            if is_num:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError(
+                        f"Schema type mismatch on numeric column '{col}' ({dtype}): "
+                        f"got {type(val).__name__} ({val!r})."
+                    )
+            elif is_bool:
+                if not isinstance(val, bool):
+                    raise ValueError(
+                        f"Schema type mismatch on boolean column '{col}' ({dtype}): "
+                        f"got {type(val).__name__} ({val!r})."
+                    )
+            elif is_bin:
+                if not isinstance(val, (bytes, bytearray, memoryview)):
+                    raise ValueError(
+                        f"Schema type mismatch on binary column '{col}' ({dtype}): "
+                        f"got {type(val).__name__} ({val!r})."
+                    )
+
+
 class IncrementalMergeEngine:
     """Applies CDC events onto processed ZSTD Parquet datasets atomically."""
 
@@ -260,6 +296,8 @@ class IncrementalMergeEngine:
                         affected[pk] = dict(ev.primary_key)
 
         final_rows = list(state.values())
+        if not existing_df.is_empty():
+            _validate_merge_schema(dict(existing_df.schema), final_rows)
         final_df = pl.DataFrame(final_rows, infer_schema_length=None, strict=False) if final_rows else pl.DataFrame()
         pub_path = self._atomic_replace_table_dir(
             table_dir, final_df, table_name=table_name, batch_id=batch_id, schema_version=schema_version
