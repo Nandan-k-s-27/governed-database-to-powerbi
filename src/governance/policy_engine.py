@@ -129,6 +129,20 @@ class GovernanceService:
             self._log_event(ctx, action, table_id, None, "BLOCKED", 0, 0, abac.reason)
             return GovernedDatasetResult(allowed=False, reason=abac.reason)
 
+        # Keep suspended tables blocked until an explicit audited approval clears governance_status.
+        if self.registry is not None:
+            tbl_meta = self.registry.get_table(table_id)
+            gov_status = str((tbl_meta or {}).get("governance_status") or "APPROVED")
+            if gov_status.startswith("SUSPENDED"):
+                reason = f"Table '{table_name}' remains {gov_status} pending explicit approval."
+                self._log_event(ctx, action, table_id, None, "SUSPENDED", 0, 0, reason)
+                return GovernedDatasetResult(
+                    allowed=False,
+                    reason=reason,
+                    rows=[],
+                    suspended_for_review=True,
+                )
+
         # Fetch previous stored classifications & actions to catch upgrades AND forbid downgrades
         prev_cls: dict[str, str] = {}
         prev_act: dict[str, str] = {}
@@ -292,6 +306,13 @@ class GovernanceService:
             primary_keys=primary_keys,
             is_cdc_update=True,
         )
+        if gov_res.suspended_for_review and not gov_res.rows:
+            redacted = [
+                e.model_copy(update={"before_image": None, "after_image": None, "primary_key": {}})
+                for e in events
+            ]
+            return redacted, True, gov_res.upgraded_columns
+
         if len(gov_res.rows) != len(sample_rows):
             raise RuntimeError("Governance transformation altered CDC image cardinality unexpectedly.")
 
@@ -318,6 +339,79 @@ class GovernanceService:
             )
 
         return governed, gov_res.suspended_for_review, gov_res.upgraded_columns
+
+    def approve_policy_review(
+        self,
+        table_id: str,
+        *,
+        actor: str,
+        role: str,
+        reason: str,
+        audit_logger: Any | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly clear a SUSPENDED governance status with authorization and audit trail."""
+        if self.registry is None:
+            raise RuntimeError("MetadataRegistry is required to approve governance policy reviews.")
+        if role != "ADMIN":
+            ctx = AccessContext(
+                actor=actor,
+                role=role,  # type: ignore[arg-type]
+                tenant_id=self.tenant_id,
+                purpose="governance_review",
+            )
+            self._log_event(
+                ctx,
+                "approve_policy_review",
+                table_id,
+                None,
+                "BLOCKED",
+                0,
+                0,
+                f"Role '{role}' unauthorized to approve policy review.",
+            )
+            raise PermissionError(
+                f"Role '{role}' is not authorized to approve governance policy reviews; ADMIN required."
+            )
+        if not reason or not reason.strip():
+            raise ValueError("An explicit non-empty approval reason is required.")
+        tbl_meta = self.registry.get_table(table_id)
+        if tbl_meta is None:
+            raise KeyError(f"Table '{table_id}' not found in metadata registry.")
+        prev_status = str(tbl_meta.get("governance_status") or "APPROVED")
+        self.registry.set_governance_status(table_id, "APPROVED")
+        ctx = AccessContext(
+            actor=actor,
+            role="ADMIN",
+            tenant_id=self.tenant_id,
+            purpose="governance_review",
+        )
+        clean_reason = reason.strip()
+        self._log_event(
+            ctx,
+            "approve_policy_review",
+            table_id,
+            None,
+            "APPROVED",
+            0,
+            0,
+            f"Approved transition {prev_status} -> APPROVED: {clean_reason}",
+        )
+        if audit_logger is not None:
+            audit_logger.log(
+                actor=actor,
+                role="ADMIN",
+                layer="governance",
+                action="policy_review_approved",
+                resource=table_id,
+                status="APPROVED",
+                details={"previous_status": prev_status, "reason": clean_reason},
+            )
+        return {
+            "table_id": table_id,
+            "previous_status": prev_status,
+            "governance_status": "APPROVED",
+            "approved_by": actor,
+        }
 
     def _log_event(
         self,

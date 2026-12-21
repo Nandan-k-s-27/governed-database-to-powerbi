@@ -1500,3 +1500,96 @@ def test_bug15_ri_violation_blocks_pointer_swap_and_records_rejected_version(tmp
     )
     assert r3.snapshot.version == 3
     assert wh.publisher.current_pointer().version == 3
+
+
+# --- Bug 16: Sensitivity-upgrade suspension clears itself on Run 2 ---
+
+
+def test_bug16_sensitivity_upgrade_stays_suspended_until_explicit_audited_approval(
+    tmp_path: Path,
+) -> None:
+    src_db = tmp_path / "gov_suspend.db"
+    c = sqlite3.connect(str(src_db))
+    c.executescript(
+        """
+        CREATE TABLE customers (customer_id INTEGER PRIMARY KEY, notes TEXT);
+        INSERT INTO customers VALUES (1, 'VIP buyer');
+        """
+    )
+    c.commit()
+    c.close()
+    install_sqlite_cdc_triggers(src_db, "customers", ["customer_id"], ["customer_id", "notes"])
+
+    settings = PlatformSettings(storage_root=tmp_path / "storage")
+    pipe = TenantPipeline("t_b16", settings=settings)
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="b16",
+            tenant_id="t_b16",
+            name="B16",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    table_id = "b16::main.customers"
+    try:
+        pipe.run_initial_load(conn, cdc_connector=cdc)
+
+        # Introduce SSN into previously benign 'notes' column
+        w = sqlite3.connect(str(src_db))
+        w.execute("UPDATE customers SET notes = 'SSN is 123-45-6789' WHERE customer_id = 1")
+        w.commit()
+        w.close()
+
+        # Run 1 MUST suspend publication and keep checkpoint at "0"
+        run1 = pipe.run_cdc_sync(conn, cdc)
+        assert "customers" in run1["suspended_tables"]
+        assert pipe.registry.get_table(table_id)["governance_status"] == "SUSPENDED_POLICY_REVIEW"
+        assert pipe.checkpoints.get(cdc.connector_id, table_id).last_committed_position == "0"
+
+        # Run 2 (no approval!) MUST STAY SUSPENDED and NOT publish or advance checkpoint!
+        run2 = pipe.run_cdc_sync(conn, cdc)
+        assert "customers" in run2["suspended_tables"]
+        assert pipe.registry.get_table(table_id)["governance_status"] == "SUSPENDED_POLICY_REVIEW"
+        assert pipe.checkpoints.get(cdc.connector_id, table_id).last_committed_position == "0"
+
+        # Non-ADMIN role MUST be rejected from approving policy review
+        with pytest.raises(PermissionError):
+            pipe.governance.approve_policy_review(
+                table_id,
+                actor="analyst_bob",
+                role="ANALYST",
+                reason="try self-approve",
+                audit_logger=pipe.audit,
+            )
+        assert pipe.registry.get_table(table_id)["governance_status"] == "SUSPENDED_POLICY_REVIEW"
+
+        # ADMIN explicit audited approval clears suspension
+        appr = pipe.governance.approve_policy_review(
+            table_id,
+            actor="sec_admin",
+            role="ADMIN",
+            reason="Reviewed; notes column is now classified RESTRICTED and dropped.",
+            audit_logger=pipe.audit,
+        )
+        assert appr["governance_status"] == "APPROVED"
+        assert pipe.registry.get_table(table_id)["governance_status"] == "APPROVED"
+        assert any(a["action"] == "policy_review_approved" for a in pipe.audit.recent(limit=20))
+        with pipe.cp.read() as db:
+            gov_rows = [
+                dict(r) for r in db.execute(
+                    "SELECT action, decision, actor FROM governance_events WHERE action = 'approve_policy_review'"
+                ).fetchall()
+            ]
+        assert any(r["decision"] == "APPROVED" and r["actor"] == "sec_admin" for r in gov_rows)
+
+        # Run 3 after explicit approval publishes cleanly with SSN dropped/protected!
+        run3 = pipe.run_cdc_sync(conn, cdc)
+        assert run3["suspended_tables"] == []
+        assert pipe.checkpoints.get(cdc.connector_id, table_id).last_committed_position == "1"
+        proc_df = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("customers"))
+        assert "123-45-6789" not in str(proc_df.to_dicts())
+    finally:
+        conn.close()
