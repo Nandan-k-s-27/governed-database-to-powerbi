@@ -2173,3 +2173,70 @@ def test_bug24_mysql_advances_position_on_empty_binlog_range_without_race() -> N
     my_db.execute_read_only = _fake_sql  # type: ignore[method-assign]
     fetch_no_back = my.extract_changes(tbl, "mysql-bin.000003:100", batch_size=100)
     assert fetch_no_back.end_position == "mysql-bin.000003:100"
+
+
+# --- Bug 25: PBIP points at analytics/<table>/v1 instead of stable current dir ---
+
+
+def test_bug25_pbip_points_at_stable_current_dir_updated_on_v2(tmp_path: Path) -> None:
+    import re
+    src_db = tmp_path / "b25.db"
+    wc = sqlite3.connect(str(src_db))
+    wc.executescript(
+        """
+        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, order_date TEXT NOT NULL, total_amount REAL NOT NULL);
+        INSERT INTO orders VALUES (1, '2026-01-10', 100.0);
+        """
+    )
+    wc.commit()
+    wc.close()
+    install_sqlite_cdc_triggers(src_db, "orders", ["order_id"], ["order_id", "order_date", "total_amount"])
+
+    settings = PlatformSettings(storage_root=tmp_path / "storage")
+    pipe = TenantPipeline("t_b25", settings=settings)
+    conn = create_connector(ConnectionConfig(
+        connection_id="b25", tenant_id="t_b25", name="B25", dialect="sqlite",
+        database_name=str(src_db), read_only=True,
+    ))
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        pipe.run_initial_load(conn, cdc_connector=cdc)
+        build = pipe.design_and_build_warehouse(full_rebuild=True, project_name="B25BI")
+        fact_tmdl = (
+            Path(build["pbip"]["output_dir"])
+            / "B25BI.SemanticModel" / "definition" / "tables" / "FactOrder.tmdl"
+        ).read_text(encoding="utf-8")
+
+        # TMDL must point at analytics/FactOrder/current (NOT /v1)
+        assert re.search(r"FactOrder[/\\]+current", fact_tmdl), fact_tmdl
+        assert not re.search(r"FactOrder[/\\]+v1\b", fact_tmdl), fact_tmdl
+
+        cur_dir = pipe.publisher.current_table_dir("FactOrder")
+        assert pipe.reader.read_directory_polars(cur_dir).height == 1
+
+        # Metrics must NOT double-count current/ copies alongside v1/
+        m_v1 = pipe.monitor.metrics.collect_all()
+        v1_files = list((pipe.paths.analytics / "FactOrder" / "v1").glob("*.parquet"))
+        dd_v1_files = list((pipe.paths.analytics / "DimDate" / "v1").glob("*.parquet"))
+        expected_ana_bytes = sum(p.stat().st_size for p in v1_files + dd_v1_files)
+        assert m_v1["storage"]["analytics_storage_bytes"] == expected_ana_bytes
+
+        # Sync a new order -> publishes v2, updates current/ atomically, keeps v1 intact
+        w = sqlite3.connect(str(src_db))
+        w.execute("INSERT INTO orders VALUES (2, '2026-02-10', 250.0)")
+        w.commit()
+        w.close()
+        sync = pipe.run_cdc_sync(conn, cdc)
+        assert sync["warehouse_update"]["snapshot"]["version"] == 2
+        assert pipe.reader.read_directory_polars(cur_dir).height == 2
+        assert pipe.reader.read_directory_polars(pipe.paths.analytics / "FactOrder" / "v1").height == 1
+        assert pipe.reader.read_directory_polars(pipe.paths.analytics / "FactOrder" / "v2").height == 2
+
+        # Legacy tenant migration: delete current/ and verify PBIPGenerator recreates it cleanly
+        import shutil
+        shutil.rmtree(cur_dir)
+        assert not cur_dir.exists()
+        pipe.pbip.generate(pipe.load_star_schema_spec(), project_name="B25BI")
+        assert pipe.reader.read_directory_polars(cur_dir).height == 2
+    finally:
+        conn.close()

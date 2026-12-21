@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +68,62 @@ class WarehouseSnapshotPublisher:
         db_next = (int(row["max_ver"]) + 1) if row else 1
         return max(ptr_next, db_next)
 
+    def current_table_dir(self, table_name: str) -> Path:
+        """Stable analytics directory updated atomically on each publish for external readers (PBIP)."""
+        return self.paths.analytics_table_dir(table_name) / "current"
+
+    def _stage_current_dir(self, table_name: str, source_ver_dir: Path) -> Path:
+        tbl_root = self.paths.analytics_table_dir(table_name)
+        tbl_root.mkdir(parents=True, exist_ok=True)
+        staging = tbl_root / f".current.staging.{uuid.uuid4().hex[:8]}"
+        staging.mkdir(parents=True, exist_ok=True)
+        try:
+            if source_ver_dir.exists():
+                for src in sorted(source_ver_dir.glob("*.parquet")):
+                    if ".tmp." in src.name:
+                        continue
+                    dst = staging / src.name
+                    try:
+                        os.link(src, dst)
+                    except OSError:
+                        shutil.copy2(src, dst)
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        return staging
+
+    def _atomic_swap_current_dir(self, table_name: str, source_ver_dir: Path) -> Path:
+        """Atomically replace analytics/<table>/current/ with hardlinked/copied files from source_ver_dir."""
+        cur_dir = self.current_table_dir(table_name)
+        staging = self._stage_current_dir(table_name, source_ver_dir)
+        backup = cur_dir.parent / f".current.backup.{uuid.uuid4().hex[:8]}"
+        try:
+            if cur_dir.exists():
+                os.replace(cur_dir, backup)
+            os.replace(staging, cur_dir)
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+        except Exception:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            if backup.exists() and not cur_dir.exists():
+                os.replace(backup, cur_dir)
+            raise
+        return cur_dir
+
+    def ensure_current_dirs(self) -> dict[str, str]:
+        """Return stable current/ dirs for every published table, migrating legacy tenants lazily."""
+        snap = self.current_pointer()
+        if snap is None:
+            return {}
+        stable_paths: dict[str, str] = {}
+        for tbl_name, ver_dir_str in snap.tables.items():
+            cur_dir = self.current_table_dir(tbl_name)
+            if not cur_dir.exists():
+                self._atomic_swap_current_dir(tbl_name, Path(ver_dir_str))
+            stable_paths[tbl_name] = str(cur_dir)
+        return stable_paths
+
     def load_current_table(self, table_name: str) -> pl.DataFrame:
         cur = self.current_pointer()
         if cur is None or table_name not in cur.tables:
@@ -108,6 +167,7 @@ class WarehouseSnapshotPublisher:
         table_paths: dict[str, str] = dict(prev.tables) if prev else {}
         row_counts: dict[str, int] = dict(prev.row_counts) if prev else {}
         checksum_inputs: list[str] = []
+        updated_ver_dirs: dict[str, Path] = {}
 
         for tbl_name, df in sorted(updated_tables.items()):
             ver_dir = self.paths.analytics_table_dir(tbl_name) / f"v{version}"
@@ -126,6 +186,7 @@ class WarehouseSnapshotPublisher:
                 checksum_inputs.append(f"{tbl_name}:EMPTY")
             table_paths[tbl_name] = str(ver_dir)
             row_counts[tbl_name] = df.height
+            updated_ver_dirs[tbl_name] = ver_dir
 
         combined_checksum = hashlib.sha256(
             "|".join(sorted(checksum_inputs)).encode("utf-8")
@@ -141,8 +202,37 @@ class WarehouseSnapshotPublisher:
             ri_valid=ri_valid,
         )
 
-        # Atomic pointer swap ensures downstream readers never see partial star-schema updates
-        self.manifests.write_pointer(self.paths.analytics_current_pointer, snap.model_dump())
+        # Stage and swap stable analytics/<table>/current/ dirs atomically, rolling back on any failure
+        # before swapping _current.json so PBIP readers never see a newer partial publish.
+        staged_current: list[tuple[str, Path, Path, Path]] = []
+        swapped: list[tuple[Path, Path]] = []
+        try:
+            for tbl_name, ver_dir in updated_ver_dirs.items():
+                cur_dir = self.current_table_dir(tbl_name)
+                staging = self._stage_current_dir(tbl_name, ver_dir)
+                backup = cur_dir.parent / f".current.backup.{uuid.uuid4().hex[:8]}"
+                staged_current.append((tbl_name, cur_dir, staging, backup))
+            for _, cur_dir, staging, backup in staged_current:
+                if cur_dir.exists():
+                    os.replace(cur_dir, backup)
+                os.replace(staging, cur_dir)
+                swapped.append((cur_dir, backup))
+
+            # Atomic pointer swap ensures downstream readers never see partial star-schema updates
+            self.manifests.write_pointer(self.paths.analytics_current_pointer, snap.model_dump())
+        except Exception:
+            for cur_dir, backup in reversed(swapped):
+                shutil.rmtree(cur_dir, ignore_errors=True)
+                if backup.exists():
+                    os.replace(backup, cur_dir)
+            for _, _, staging, _ in staged_current:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+            raise
+        else:
+            for _, backup in swapped:
+                if backup.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
 
         with self.cp.transaction() as conn:
             conn.execute(

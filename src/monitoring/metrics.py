@@ -22,6 +22,12 @@ def _dir_parquet_stats(directory: Path) -> tuple[int, int, int]:
     for p in directory.rglob("*.parquet"):
         if ".tmp." in p.name:
             continue
+        rel_parts = p.relative_to(directory).parts
+        if any(
+            part == "current" or ".staging." in part or ".backup." in part
+            for part in rel_parts
+        ):
+            continue
         count += 1
         total_bytes += p.stat().st_size
         try:

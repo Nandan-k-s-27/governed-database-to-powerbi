@@ -207,11 +207,12 @@ class PBIPGenerator:
         pbip_path.write_text(json.dumps(pbip_doc, indent=2), encoding="utf-8")
         written.append(pbip_path)
 
-        # 2. SemanticModel (TMDL)
+        # 2. SemanticModel (TMDL) pointing at stable analytics/<table>/current/ dirs
+        stable_paths = self.publisher.ensure_current_dirs()
         tmdl_files = self.tmdl.generate(
             spec,
             semantic_model_dir=sem_dir,
-            table_paths=snap.tables,
+            table_paths=stable_paths,
             table_schemas=table_schemas,
             enable_incremental_refresh=enable_incremental_refresh,
         )
