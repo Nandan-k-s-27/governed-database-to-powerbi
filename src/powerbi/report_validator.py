@@ -86,6 +86,9 @@ class ReportValidator:
                     inc_configured = True
                 if "partition " not in txt and "refreshPolicy" not in txt:
                     errors.append(f"Table '{t_name}' has neither a partition nor a refreshPolicy.")
+                key_count = len(re.findall(r"^\t\tisKey\s*$", txt, flags=re.M))
+                if key_count > 1:
+                    errors.append(f"Table '{t_name}' marks {key_count} columns with isKey (at most 1 allowed).")
 
         # Validate RangeStart/RangeEnd expressions if incremental refresh expected
         expr_path = defn_dir / "expressions.tmdl"

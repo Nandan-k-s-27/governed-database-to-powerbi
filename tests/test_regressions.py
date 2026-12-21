@@ -2240,3 +2240,52 @@ def test_bug25_pbip_points_at_stable_current_dir_updated_on_v2(tmp_path: Path) -
         assert pipe.reader.read_directory_polars(cur_dir).height == 2
     finally:
         conn.close()
+
+
+# --- Bug 26: DimDate TMDL marks two columns isKey ---
+
+
+def test_bug26_dimdate_tmdl_has_single_iskey_and_preserves_date_relationships(tmp_path: Path) -> None:
+    import re
+    from src.powerbi import ReportValidator
+
+    src_db = tmp_path / "b26.db"
+    wc = sqlite3.connect(str(src_db))
+    wc.executescript(
+        """
+        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, order_date TEXT NOT NULL, total_amount REAL NOT NULL);
+        INSERT INTO orders VALUES (1, '2026-01-10', 100.0);
+        """
+    )
+    wc.commit()
+    wc.close()
+
+    pipe = TenantPipeline("t_b26", settings=PlatformSettings(storage_root=tmp_path / "storage"))
+    conn = create_connector(ConnectionConfig(
+        connection_id="b26", tenant_id="t_b26", name="B26", dialect="sqlite",
+        database_name=str(src_db), read_only=True,
+    ))
+    try:
+        pipe.run_initial_load(conn)
+        build = pipe.design_and_build_warehouse(full_rebuild=True, project_name="B26BI")
+        sem_defn = Path(build["pbip"]["output_dir"]) / "B26BI.SemanticModel" / "definition"
+        dd_tmdl = (sem_defn / "tables" / "DimDate.tmdl").read_text(encoding="utf-8")
+        assert len(re.findall(r"^\t\tisKey\s*$", dd_tmdl, flags=re.M)) == 1
+        # date_iso keeps isKey (required for dataCategory: Time); date_sk keeps isHidden and relationship target
+        assert "column date_iso\n\t\tdataType: dateTime\n\t\tformatString: yyyy-mm-dd\n\t\tisKey" in dd_tmdl
+        assert "column date_sk\n\t\tdataType: int64\n\t\tisHidden\n\t\tsummarizeBy: none" in dd_tmdl
+        rels = (sem_defn / "relationships.tmdl").read_text(encoding="utf-8")
+        assert "FactOrder.date_sk" in rels and "DimDate.date_sk" in rels
+        assert build["pbip"]["validation"]["valid"] is True
+
+        # Tampering DimDate to add a second isKey must fail ReportValidator
+        bad_dd = dd_tmdl.replace(
+            "column date_sk\n\t\tdataType: int64\n\t\tisHidden",
+            "column date_sk\n\t\tdataType: int64\n\t\tisKey\n\t\tisHidden",
+        )
+        (sem_defn / "tables" / "DimDate.tmdl").write_text(bad_dd, encoding="utf-8")
+        v_bad = ReportValidator().validate_project(Path(build["pbip"]["pbip_path"]))
+        assert v_bad.valid is False
+        assert any("isKey" in e for e in v_bad.errors)
+    finally:
+        conn.close()

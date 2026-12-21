@@ -183,7 +183,9 @@ class TMDLGenerator:
             lines.append(f"\tcolumn {tmdl_quote_name(col_name)}")
             lines.append(f"\t\tdataType: {tmdl_type}")
             if col_name == dim.surrogate_key:
-                lines.append("\t\tisKey")
+                # For DimDate (dataCategory: Time), date_iso carries the sole isKey marker.
+                if dim.name != "DimDate":
+                    lines.append("\t\tisKey")
                 lines.append("\t\tisHidden")
             if dim.name == "DimDate" and col_name == "date_iso":
                 lines.append("\t\tformatString: yyyy-mm-dd")
