@@ -17,7 +17,7 @@ from typing import Any
 import polars as pl
 from pydantic import BaseModel, Field
 
-from src.cdc.base_cdc import CDCEvent
+from src.cdc.base_cdc import CDCEvent, pk_change_parts
 from src.config.control_plane import utc_now_iso
 from src.config.settings import TenantPaths
 from src.storage.manifests import BatchManifest, ManifestFileEntry, ManifestStore
@@ -141,10 +141,14 @@ class IncrementalMergeEngine:
             for row in existing_df.to_dicts():
                 state[_pk_tuple(row, primary_keys)] = row
 
-        # Process events in strict source-position + sequence order
+        # Process events in strict source-position + sequence order (DELETE before INSERT on split ties)
         ordered = sorted(
             events,
-            key=lambda e: (_sort_key(e.source_position, e.event_timestamp), e.sequence_number),
+            key=lambda e: (
+                _sort_key(e.source_position, e.event_timestamp),
+                e.sequence_number,
+                0 if e.operation == "DELETE" else 1,
+            ),
         )
 
         inserts = 0
@@ -178,6 +182,50 @@ class IncrementalMergeEngine:
                 affected[pk] = dict(ev.primary_key)
 
             elif ev.operation == "UPDATE":
+                pk_changed = pk_change_parts(ev.before_image, ev.after_image, ev.primary_key, primary_keys)
+                if pk_changed is not None:
+                    old_pk_dict, new_pk_dict = pk_changed
+                    old_pk_t = _pk_tuple(old_pk_dict, primary_keys)
+                    old_existing = state.get(old_pk_t)
+                    old_is_late = False
+                    if old_existing is not None and old_existing.get("_cdc_pos") is not None:
+                        old_cur_key = _sort_key(old_existing.get("_cdc_pos"), old_existing.get("_cdc_event_ts"))
+                        if ev_key < old_cur_key:
+                            late_ignored += 1
+                            old_is_late = True
+                    if not old_is_late and old_existing is not None:
+                        if soft_delete:
+                            if old_existing.get("_is_deleted") is not True:
+                                old_base = dict(old_existing)
+                                old_base["_cdc_pos"] = ev.source_position
+                                old_base["_cdc_event_ts"] = ev.event_timestamp
+                                old_base["_is_deleted"] = True
+                                state[old_pk_t] = old_base
+                                deletes += 1
+                                affected[old_pk_t] = dict(old_pk_dict)
+                        else:
+                            del state[old_pk_t]
+                            deletes += 1
+                            affected[old_pk_t] = dict(old_pk_dict)
+                    new_pk_t = _pk_tuple(new_pk_dict, primary_keys)
+                    new_existing = state.get(new_pk_t)
+                    if new_existing is not None and new_existing.get("_cdc_pos") is not None:
+                        new_cur_key = _sort_key(new_existing.get("_cdc_pos"), new_existing.get("_cdc_event_ts"))
+                        if ev_key < new_cur_key:
+                            late_ignored += 1
+                            continue
+                    payload = dict(new_existing) if new_existing else {}
+                    payload.update(ev.after_image or {})
+                    payload["_cdc_pos"] = ev.source_position
+                    payload["_cdc_event_ts"] = ev.event_timestamp
+                    payload["_is_deleted"] = False
+                    if new_existing is None:
+                        inserts += 1
+                    else:
+                        updates += 1
+                    state[new_pk_t] = payload
+                    affected[new_pk_t] = dict(new_pk_dict)
+                    continue
                 base = dict(existing) if existing else {}
                 base.update(ev.after_image or {})
                 base["_cdc_pos"] = ev.source_position

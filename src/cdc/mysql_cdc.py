@@ -11,6 +11,7 @@ from .base_cdc import (
     CDCBatchFetch,
     CDCEvent,
     SourceLogExpiredError,
+    expand_pk_change_events,
 )
 
 
@@ -91,17 +92,18 @@ class MySQLCDCConnector(BaseCDCConnector):
             )
         start_pos = from_position or self.capture_current_position()
         log_file, log_pos = parse_binlog_position(start_pos)
-        events = self.stream_provider.read_events(
+        raw_events = self.stream_provider.read_events(
             schema_name=table.schema_name,
             table_name=table.table_name,
             log_file=log_file,
             log_pos=log_pos,
             batch_size=batch_size,
         )
+        events = expand_pk_change_events(raw_events, table.primary_keys)
         end_pos = events[-1].source_position if events else start_pos
         return CDCBatchFetch(
             events=events,
             start_position=start_pos,
             end_position=end_pos,
-            has_more=(len(events) >= batch_size),
+            has_more=(len(raw_events) >= batch_size),
         )

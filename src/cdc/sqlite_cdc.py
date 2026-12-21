@@ -23,6 +23,7 @@ from .base_cdc import (
     CDCEvent,
     CDCOperation,
     SourceLogExpiredError,
+    expand_pk_change_events,
     make_event_id,
 )
 
@@ -250,6 +251,7 @@ class SQLiteSimulatedCDCConnector(BaseCDCConnector):
                     sequence_number=int(r["seq_id"]),
                 )
             )
+        events = expand_pk_change_events(events, table.primary_keys)
         end_pos = events[-1].source_position if events else str(start_seq)
         return CDCBatchFetch(
             events=events,

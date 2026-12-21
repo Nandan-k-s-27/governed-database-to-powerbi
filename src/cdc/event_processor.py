@@ -126,7 +126,12 @@ class CDCEventProcessor:
         # Deterministic ordering preserves transaction sequence even for out-of-order inputs
         ordered_events = sorted(
             raw_events,
-            key=lambda e: (self.cdc.position_sort_key(e.source_position), e.sequence_number, e.event_timestamp),
+            key=lambda e: (
+                self.cdc.position_sort_key(e.source_position),
+                e.sequence_number,
+                e.event_timestamp,
+                0 if e.operation == "DELETE" else 1,
+            ),
         )
         unique_events, dup_count = self.dedup.filter_new(ordered_events)
 

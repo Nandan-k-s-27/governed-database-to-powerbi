@@ -14,6 +14,7 @@ from .base_cdc import (
     CDCEvent,
     CDCOperation,
     SourceLogExpiredError,
+    expand_pk_change_events,
     make_event_id,
 )
 
@@ -178,7 +179,7 @@ class SQLServerCDCConnector(BaseCDCConnector):
                     sequence_number=seq,
                 )
             )
-        return events
+        return expand_pk_change_events(events, table.primary_keys)
 
     def _extract_change_tracking(
         self,

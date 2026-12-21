@@ -12,6 +12,7 @@ import polars as pl
 from src.audit import AuditLogger, LineageTracker
 from src.batch import BatchManager, DeadLetterQueue
 from src.cdc import BaseCDCConnector, CDCEventProcessor, CheckpointManager
+from src.cdc.base_cdc import pk_change_parts
 from src.config import LocalEncryptedSecretsManager, PlatformSettings
 from src.config.control_plane import ControlPlaneDB
 from src.connectors import BaseConnector, DiscoveredTable
@@ -326,12 +327,23 @@ class TenantPipeline:
                         if ev.operation == "DELETE":
                             row = dict(ev.before_image or ev.primary_key)
                             row["_is_deleted"] = True
+                            row["_cdc_event_ts"] = ev.event_timestamp
+                            row["_cdc_pos"] = ev.source_position
+                            delta_rows.append(row)
                         else:
+                            if ev.operation == "UPDATE" and pk_change_parts(
+                                ev.before_image, ev.after_image, ev.primary_key, tbl.primary_keys
+                            ) is not None:
+                                del_row = dict(ev.before_image or {})
+                                del_row["_is_deleted"] = True
+                                del_row["_cdc_event_ts"] = ev.event_timestamp
+                                del_row["_cdc_pos"] = ev.source_position
+                                delta_rows.append(del_row)
                             row = dict(ev.after_image or {})
                             row["_is_deleted"] = False
-                        row["_cdc_event_ts"] = ev.event_timestamp
-                        row["_cdc_pos"] = ev.source_position
-                        delta_rows.append(row)
+                            row["_cdc_event_ts"] = ev.event_timestamp
+                            row["_cdc_pos"] = ev.source_position
+                            delta_rows.append(row)
 
                     pending_batches.append((tbl, res, batch_prev_pos, gov_events))
                     cur_pos = res.end_position

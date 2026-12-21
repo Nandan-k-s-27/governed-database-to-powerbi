@@ -562,3 +562,198 @@ def test_bug6_full_load_captures_cdc_position_inside_sqlite_snapshot(
         assert len(pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("orders"))) == 2
     finally:
         conn.close()
+
+
+# --- Bug 7: UPDATE that changes a primary key leaves the old row active ---
+
+
+def test_bug7_pk_change_update_deletes_old_key_and_inserts_new_key_all_connectors(
+    tmp_path: Path,
+) -> None:
+    from src.cdc import CDCEvent, PostgresCDCConnector, SQLServerCDCConnector, make_event_id
+    from src.cdc.mysql_cdc import MySQLCDCConnector
+    from src.connectors import MySQLConnector, PostgresConnector, SQLServerConnector
+    from src.connectors.base_connector import DiscoveredColumn, DiscoveredTable
+    from src.processing import IncrementalMergeEngine
+
+    # 1. SQLite CDC connector + full pipeline (Silver & Fact)
+    src_db = tmp_path / "pk_change.db"
+    c = sqlite3.connect(str(src_db))
+    c.executescript(
+        """
+        CREATE TABLE orders (order_id INTEGER PRIMARY KEY, order_date TEXT, total_amount REAL);
+        INSERT INTO orders VALUES (100, '2026-01-10', 50.0);
+        """
+    )
+    c.commit()
+    c.close()
+    install_sqlite_cdc_triggers(src_db, "orders", ["order_id"], ["order_id", "order_date", "total_amount"])
+
+    settings = PlatformSettings(storage_root=tmp_path / "storage")
+    pipe = TenantPipeline("t_b7", settings=settings)
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="b7",
+            tenant_id="t_b7",
+            name="B7",
+            dialect="sqlite",
+            database_name=str(src_db),
+            read_only=True,
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        pipe.run_initial_load(conn, cdc_connector=cdc)
+        pipe.design_and_build_warehouse(full_rebuild=True, project_name="B7BI")
+
+        w = sqlite3.connect(str(src_db))
+        w.execute("UPDATE orders SET order_id = 200, total_amount = 75.0 WHERE order_id = 100")
+        w.commit()
+        w.close()
+
+        tbl = next(t for t in SchemaDiscoveryService().discover(conn) if t.table_name == "orders")
+        batch = cdc.extract_changes(tbl, from_position="0")
+        assert [(e.operation, e.primary_key) for e in batch.events] == [
+            ("DELETE", {"order_id": 100}),
+            ("INSERT", {"order_id": 200}),
+        ]
+
+        sync = pipe.run_cdc_sync(conn, cdc)
+        assert sync["events"]["deletes"] == 1
+        assert sync["events"]["inserts"] == 1
+
+        proc_df = pipe.reader.read_directory_polars(pipe.paths.processed_table_dir("orders"))
+        active_proc = proc_df.filter(~pl.col("_is_deleted")).to_dicts()
+        assert [r["order_id"] for r in active_proc] == [200]
+        assert active_proc[0]["total_amount"] == 75.0
+
+        fact_df = pipe.publisher.load_current_table("FactOrder")
+        active_fact = fact_df.filter(~pl.col("_is_deleted")).to_dicts()
+        assert [r["order_id"] for r in active_fact] == [200]
+    finally:
+        conn.close()
+
+    # 2. Postgres wal2json connector
+    pg_tbl = DiscoveredTable(
+        database_name="db",
+        schema_name="public",
+        table_name="cust",
+        columns=[
+            DiscoveredColumn(name="id", ordinal_position=0, data_type="INT", is_primary_key=True),
+            DiscoveredColumn(name="city", ordinal_position=1, data_type="TEXT"),
+        ],
+        primary_keys=["id"],
+    )
+    pg = PostgresCDCConnector(
+        PostgresConnector(
+            ConnectionConfig(connection_id="pg", tenant_id="t", name="pg", dialect="postgresql", database_name="db")
+        )
+    )
+    pg_events = pg._parse_wal2json_rows(
+        pg_tbl,
+        [
+            {
+                "lsn": "0/2000",
+                "xid": "11",
+                "data": (
+                    '{"change":[{"kind":"update","schema":"public","table":"cust",'
+                    '"columnnames":["id","city"],"columnvalues":[2,"NYC"],'
+                    '"oldkeys":{"keynames":["id"],"keyvalues":[1]}}]}'
+                ),
+            }
+        ],
+        from_position="0/1000",
+    )
+    assert [(e.operation, e.primary_key) for e in pg_events] == [
+        ("DELETE", {"id": 1}),
+        ("INSERT", {"id": 2}),
+    ]
+    assert pg_events[0].before_image == {"id": 1}
+    assert pg_events[1].after_image == {"id": 2, "city": "NYC"}
+
+    # 3. SQL Server CDC connector (UPDATE_BEFORE=3 + UPDATE_AFTER=4 changing PK)
+    ss_tbl = pg_tbl.model_copy(update={"schema_name": "dbo"})
+    ss = SQLServerCDCConnector(
+        SQLServerConnector(
+            ConnectionConfig(connection_id="ss", tenant_id="t", name="ss", dialect="sqlserver", database_name="db")
+        )
+    )
+    ss_events = ss._convert_cdc_rows(
+        ss_tbl,
+        [
+            {"__$operation": 3, "__$start_lsn": b"\x00\x02", "__$seqval": b"\x00\x02", "id": 1, "city": "LA"},
+            {"__$operation": 4, "__$start_lsn": b"\x00\x02", "__$seqval": b"\x00\x02", "id": 2, "city": "NYC"},
+        ],
+    )
+    assert [(e.operation, e.primary_key) for e in ss_events] == [
+        ("DELETE", {"id": 1}),
+        ("INSERT", {"id": 2}),
+    ]
+    assert ss_events[0].before_image == {"id": 1, "city": "LA"}
+    assert ss_events[1].after_image == {"id": 2, "city": "NYC"}
+
+    # 4. MySQL CDC connector normalizing provider UPDATE with changed PK
+    class _FakeMySQLProvider:
+        def read_events(self, **kwargs):
+            return [
+                CDCEvent(
+                    event_id=make_event_id(
+                        tenant_id="t",
+                        connection_id="my",
+                        table_id="my::db.cust",
+                        source_position="mysql-bin.000001:200",
+                        operation="UPDATE",
+                        primary_key={"id": 2},
+                    ),
+                    tenant_id="t",
+                    database_id="db",
+                    connection_id="my",
+                    table_name="cust",
+                    table_id="my::db.cust",
+                    primary_key={"id": 2},
+                    operation="UPDATE",
+                    before_image={"id": 1, "city": "LA"},
+                    after_image={"id": 2, "city": "NYC"},
+                    source_position="mysql-bin.000001:200",
+                    event_timestamp="2026-01-01T00:00:00Z",
+                )
+            ]
+
+    my = MySQLCDCConnector(
+        MySQLConnector(
+            ConnectionConfig(connection_id="my", tenant_id="t", name="my", dialect="mysql", database_name="db")
+        ),
+        stream_provider=_FakeMySQLProvider(),
+    )
+    my.check_log_retention = lambda table, last_position: True  # type: ignore[method-assign]
+    my_fetch = my.extract_changes(ss_tbl.model_copy(update={"schema_name": "db"}), "mysql-bin.000001:100", batch_size=1)
+    assert [(e.operation, e.primary_key) for e in my_fetch.events] == [
+        ("DELETE", {"id": 1}),
+        ("INSERT", {"id": 2}),
+    ]
+    assert my_fetch.has_more is True
+
+    # 5. Defense-in-depth: IncrementalMergeEngine handles an unsplit UPDATE with changed PK
+    merge = IncrementalMergeEngine(PlatformSettings(storage_root=tmp_path / "m").tenant_paths("t_m"))
+    merge.publish_initial_snapshot("cust", [{"id": 1, "city": "LA"}], batch_id="b0", primary_keys=["id"], snapshot_position="1")
+    unsplit = CDCEvent(
+        event_id=make_event_id(
+            tenant_id="t_m", connection_id="c", table_id="t", source_position="2", operation="UPDATE", primary_key={"id": 2}
+        ),
+        tenant_id="t_m",
+        database_id="db",
+        connection_id="c",
+        table_name="cust",
+        table_id="t",
+        primary_key={"id": 2},
+        operation="UPDATE",
+        before_image={"id": 1, "city": "LA"},
+        after_image={"id": 2, "city": "NYC"},
+        source_position="2",
+        event_timestamp="2026-01-01T00:00:00Z",
+    )
+    m_res = merge.apply_cdc_events("cust", [unsplit], batch_id="b1", primary_keys=["id"], soft_delete=True)
+    assert m_res.deletes_applied == 1
+    assert m_res.inserts_applied == 1
+    df_m = merge.reader.read_directory_polars(merge.paths.processed_table_dir("cust"))
+    assert df_m.filter(~pl.col("_is_deleted"))["id"].to_list() == [2]

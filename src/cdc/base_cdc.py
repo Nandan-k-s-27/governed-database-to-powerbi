@@ -53,6 +53,96 @@ def make_event_id(
     return "evt_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
+def pk_change_parts(
+    before_image: dict[str, Any] | None,
+    after_image: dict[str, Any] | None,
+    primary_key: dict[str, Any],
+    primary_keys: list[str],
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Return (old_pk, new_pk) when an UPDATE modifies any primary key column, else None."""
+    if not primary_keys or before_image is None:
+        return None
+    if not all(k in before_image for k in primary_keys):
+        return None
+    old_pk = {k: before_image[k] for k in primary_keys}
+    if after_image is not None and all(k in after_image for k in primary_keys):
+        new_pk = {k: after_image[k] for k in primary_keys}
+    elif all(k in primary_key for k in primary_keys):
+        new_pk = {k: primary_key[k] for k in primary_keys}
+    else:
+        return None
+    return (old_pk, new_pk) if old_pk != new_pk else None
+
+
+def expand_pk_change_events(events: list[CDCEvent], primary_keys: list[str]) -> list[CDCEvent]:
+    """Expand any UPDATE that changes a primary key into DELETE(old_pk) + INSERT(new_pk)."""
+    out: list[CDCEvent] = []
+    for ev in events:
+        if ev.operation == "UPDATE":
+            changed = pk_change_parts(ev.before_image, ev.after_image, ev.primary_key, primary_keys)
+            if changed is not None:
+                old_pk, new_pk = changed
+                out.append(
+                    CDCEvent(
+                        event_id=make_event_id(
+                            tenant_id=ev.tenant_id,
+                            connection_id=ev.connection_id,
+                            table_id=ev.table_id,
+                            source_position=ev.source_position,
+                            source_tx_id=ev.source_tx_id,
+                            sequence_number=ev.sequence_number,
+                            operation="DELETE",
+                            primary_key=old_pk,
+                        ),
+                        tenant_id=ev.tenant_id,
+                        database_id=ev.database_id,
+                        connection_id=ev.connection_id,
+                        table_name=ev.table_name,
+                        table_id=ev.table_id,
+                        primary_key=old_pk,
+                        operation="DELETE",
+                        before_image=ev.before_image,
+                        after_image=None,
+                        source_tx_id=ev.source_tx_id,
+                        source_position=ev.source_position,
+                        event_timestamp=ev.event_timestamp,
+                        extraction_timestamp=ev.extraction_timestamp,
+                        sequence_number=ev.sequence_number,
+                    )
+                )
+                out.append(
+                    CDCEvent(
+                        event_id=make_event_id(
+                            tenant_id=ev.tenant_id,
+                            connection_id=ev.connection_id,
+                            table_id=ev.table_id,
+                            source_position=ev.source_position,
+                            source_tx_id=ev.source_tx_id,
+                            sequence_number=ev.sequence_number,
+                            operation="INSERT",
+                            primary_key=new_pk,
+                        ),
+                        tenant_id=ev.tenant_id,
+                        database_id=ev.database_id,
+                        connection_id=ev.connection_id,
+                        table_name=ev.table_name,
+                        table_id=ev.table_id,
+                        primary_key=new_pk,
+                        operation="INSERT",
+                        before_image=None,
+                        after_image=ev.after_image,
+                        source_tx_id=ev.source_tx_id,
+                        source_position=ev.source_position,
+                        event_timestamp=ev.event_timestamp,
+                        extraction_timestamp=ev.extraction_timestamp,
+                        sequence_number=ev.sequence_number,
+                    )
+                )
+                continue
+        out.append(ev)
+    return out
+
+
 class CDCEvent(BaseModel):
     event_id: str
     tenant_id: str
