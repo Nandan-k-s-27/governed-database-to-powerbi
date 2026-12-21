@@ -45,6 +45,7 @@ class SCDApplyStats(BaseModel):
     inserts: int = 0
     scd1_updates: int = 0
     scd2_new_versions: int = 0
+    deletes: int = 0
     unchanged: int = 0
     inferred_members_created: int = 0
     total_rows: int = 0
@@ -85,6 +86,7 @@ class SCDManager:
         for attr in dim_spec.attributes:
             unknown[attr] = None if attr in non_string_attrs else "Unknown"
         unknown["_is_inferred"] = True
+        unknown["_is_deleted"] = False
         if dim_spec.scd_type == 2:
             unknown["effective_start_ts"] = "1900-01-01T00:00:00+00:00"
             unknown["effective_end_ts"] = OPEN_END_TS
@@ -120,6 +122,7 @@ class SCDManager:
         unknown_rows: list[dict[str, Any]] = []
 
         for r in existing_rows:
+            r.setdefault("_is_deleted", False)
             if r.get(sk_col) == UNKNOWN_SK:
                 unknown_rows.append(r)
             elif dim_spec.scd_type == 2 and not r.get("is_current", True):
@@ -135,27 +138,51 @@ class SCDManager:
                 pos_k = (0, int(pos))
             except ValueError:
                 pos_k = (1, pos)
-            return (dt or datetime.min.replace(tzinfo=timezone.utc), pos_k)
+            return (dt or datetime.min.replace(tzinfo=timezone.utc), pos_k, 0 if r.get("_is_deleted") else 1)
 
         ordered_incoming = sorted(incoming_rows, key=_in_order)
 
         for raw_in in ordered_incoming:
-            if raw_in.get("_is_deleted"):
-                continue
             nk = _nk_tuple(raw_in, nk_cols)
-            clean_in = {k: raw_in.get(k) for k in nk_cols + dim_spec.attributes if k in raw_in}
             cur = current_by_nk.get(nk)
+            if raw_in.get("_is_deleted"):
+                if cur is None or cur.get("_is_inferred", False):
+                    continue
+                if cur.get("_is_deleted") is True:
+                    continue
+                if dim_spec.scd_type == 2:
+                    ev_ts = str(raw_in.get("_cdc_event_ts") or ts)
+                    closed = dict(cur)
+                    closed["effective_end_ts"] = ev_ts
+                    closed["is_current"] = False
+                    closed["_is_deleted"] = True
+                    history_rows.append(closed)
+                    del current_by_nk[nk]
+                else:
+                    flagged = dict(cur)
+                    flagged["_is_deleted"] = True
+                    current_by_nk[nk] = flagged
+                stats.deletes += 1
+                continue
+
+            clean_in = {k: raw_in.get(k) for k in nk_cols + dim_spec.attributes if k in raw_in}
 
             if cur is None:
-                # New dimension member
+                # New dimension member (bump version_number past any previously closed/deleted versions)
+                prev_max_ver = max(
+                    (int(h.get("version_number", 1)) for h in history_rows if _nk_tuple(h, nk_cols) == nk),
+                    default=0,
+                )
+                new_ver = prev_max_ver + 1
                 new_rec = dict(clean_in)
-                new_rec[sk_col] = generate_surrogate_key(dim_spec.name, nk, version_number=1)
+                new_rec[sk_col] = generate_surrogate_key(dim_spec.name, nk, version_number=new_ver)
                 new_rec["_is_inferred"] = False
+                new_rec["_is_deleted"] = False
                 if dim_spec.scd_type == 2:
                     new_rec["effective_start_ts"] = str(raw_in.get("_cdc_event_ts") or ts)
                     new_rec["effective_end_ts"] = OPEN_END_TS
                     new_rec["is_current"] = True
-                    new_rec["version_number"] = 1
+                    new_rec["version_number"] = new_ver
                 current_by_nk[nk] = new_rec
                 stats.inserts += 1
                 continue
@@ -165,18 +192,26 @@ class SCDManager:
                 upgraded = dict(cur)
                 upgraded.update(clean_in)
                 upgraded["_is_inferred"] = False
+                upgraded["_is_deleted"] = False
                 current_by_nk[nk] = upgraded
                 stats.scd1_updates += 1
                 continue
 
-            # SCD Type 0: preserve original values completely
+            # SCD Type 0: preserve original values completely (clear soft-delete flag if re-inserted)
             if dim_spec.scd_type == 0:
-                stats.unchanged += 1
+                if cur.get("_is_deleted") is True:
+                    revived = dict(cur)
+                    revived["_is_deleted"] = False
+                    current_by_nk[nk] = revived
+                    stats.scd1_updates += 1
+                else:
+                    stats.unchanged += 1
                 continue
 
             if dim_spec.scd_type == 1:
-                changed = False
+                changed = cur.get("_is_deleted") is True
                 updated = dict(cur)
+                updated["_is_deleted"] = False
                 for attr in dim_spec.attributes:
                     if attr in immutable_set:
                         continue
@@ -199,6 +234,7 @@ class SCDManager:
                 closed = dict(cur)
                 closed["effective_end_ts"] = ev_ts
                 closed["is_current"] = False
+                closed.setdefault("_is_deleted", False)
                 history_rows.append(closed)
 
                 new_ver = int(cur.get("version_number", 1)) + 1
@@ -212,6 +248,7 @@ class SCDManager:
                 new_rec["is_current"] = True
                 new_rec["version_number"] = new_ver
                 new_rec["_is_inferred"] = False
+                new_rec["_is_deleted"] = False
                 current_by_nk[nk] = new_rec
                 stats.scd2_new_versions += 1
             else:
@@ -245,6 +282,7 @@ class SCDManager:
         rec: dict[str, Any] = {
             dim_spec.surrogate_key: generate_surrogate_key(dim_spec.name, natural_key_values, version_number=1),
             "_is_inferred": True,
+            "_is_deleted": False,
         }
         for col, val in zip(dim_spec.natural_keys, natural_key_values):
             rec[col] = val

@@ -1317,3 +1317,87 @@ def test_bug13_masking_preserves_numeric_column_types(tmp_path: Path) -> None:
     df = pl.DataFrame(res.rows)
     assert df.schema["salary"] != pl.String
     assert all(not isinstance(v, str) for v in df["salary"].to_list())
+
+
+# --- Bug 14: Source deletes ignored by dimensions (scd_manager.apply_delta skips _is_deleted) ---
+
+
+def test_bug14_dimension_handles_source_deletes_and_pk_change_closes_old_version() -> None:
+    from src.modeling import DimensionSpec, SCDManager
+
+    mgr = SCDManager()
+
+    # 1. SCD2: delete closes active version and flags _is_deleted=True; re-insert bumps version_number
+    dim2 = DimensionSpec(
+        name="DimCustomer",
+        source_table="customers",
+        surrogate_key="customer_sk",
+        natural_keys=["customer_id"],
+        attributes=["city"],
+        scd_type=2,
+        scd2_tracked_columns=["city"],
+    )
+    df1, _ = mgr.apply_delta(
+        dim2,
+        pl.DataFrame(),
+        [{"customer_id": 1, "city": "Bengaluru", "_cdc_event_ts": "2026-01-01T00:00:00+00:00", "_cdc_pos": "1"}],
+    )
+    df2, st2 = mgr.apply_delta(
+        dim2,
+        df1,
+        [{"customer_id": 1, "city": "Bengaluru", "_is_deleted": True, "_cdc_event_ts": "2026-02-01T00:00:00+00:00", "_cdc_pos": "2"}],
+    )
+    assert st2.deletes == 1
+    c1 = df2.filter(pl.col("customer_id") == 1).to_dicts()
+    assert len(c1) == 1
+    assert c1[0]["is_current"] is False
+    assert c1[0]["_is_deleted"] is True
+    assert c1[0]["effective_end_ts"] == "2026-02-01T00:00:00+00:00"
+
+    # Replaying the delete is idempotent
+    df2_rep, st2_rep = mgr.apply_delta(
+        dim2,
+        df2,
+        [{"customer_id": 1, "city": "Bengaluru", "_is_deleted": True, "_cdc_event_ts": "2026-02-01T00:00:00+00:00", "_cdc_pos": "2"}],
+    )
+    assert st2_rep.deletes == 0
+    assert df2_rep.height == df2.height
+
+    # Re-inserting same natural key creates version 2 with distinct surrogate_key (no duplicate SK!)
+    df3, st3 = mgr.apply_delta(
+        dim2,
+        df2_rep,
+        [{"customer_id": 1, "city": "Mumbai", "_cdc_event_ts": "2026-03-01T00:00:00+00:00", "_cdc_pos": "3"}],
+    )
+    assert st3.inserts == 1
+    c1_all = df3.filter(pl.col("customer_id") == 1).sort("version_number").to_dicts()
+    assert [(r["version_number"], r["city"], r["is_current"], r["_is_deleted"]) for r in c1_all] == [
+        (1, "Bengaluru", False, True),
+        (2, "Mumbai", True, False),
+    ]
+    assert c1_all[0]["customer_sk"] != c1_all[1]["customer_sk"]
+
+    # 2. SCD1: delete flags _is_deleted=True without hard-deleting row (preserves fact joins)
+    dim1 = DimensionSpec(
+        name="DimProduct",
+        source_table="products",
+        surrogate_key="product_sk",
+        natural_keys=["product_id"],
+        attributes=["name"],
+        scd_type=1,
+    )
+    p1, _ = mgr.apply_delta(dim1, pl.DataFrame(), [{"product_id": 10, "name": "Widget"}])
+    # Legacy dim DataFrame without _is_deleted column still works cleanly
+    p1_legacy = p1.drop("_is_deleted") if "_is_deleted" in p1.columns else p1
+    p2, pst = mgr.apply_delta(dim1, p1_legacy, [{"product_id": 10, "name": "Widget", "_is_deleted": True}])
+    assert pst.deletes == 1
+    row10 = p2.filter(pl.col("product_id") == 10).to_dicts()
+    assert len(row10) == 1
+    assert row10[0]["_is_deleted"] is True
+
+    # 3. SCD2 delete of nonexistent key is ignored (no phantom tombstone)
+    df_ph, st_ph = mgr.apply_delta(
+        dim2, df1, [{"customer_id": 999, "city": "Ghost", "_is_deleted": True}]
+    )
+    assert st_ph.deletes == 0
+    assert df_ph.filter(pl.col("customer_id") == 999).height == 0
