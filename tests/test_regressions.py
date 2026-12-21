@@ -1647,3 +1647,59 @@ def test_bug17_token_and_value_classification_avoids_false_positives_and_keeps_r
         cc = clf.classify_column(col, vals)
         assert cc.classification == exp_cls, f"{col}: expected {exp_cls}, got {cc.classification}"
         assert cc.policy_action == exp_act, f"{col}: expected {exp_act}, got {cc.policy_action}"
+
+
+# --- Bug 18: Raw CDC primary_key_json written unencrypted when encrypt_raw_cdc=True ---
+
+
+def test_bug18_raw_cdc_primary_key_json_is_encrypted_when_enabled(tmp_path: Path) -> None:
+    from src.cdc import CDCEvent, CDCEventProcessor, make_event_id
+    from src.config import LocalEncryptedSecretsManager
+    from src.config.control_plane import ControlPlaneDB
+    from src.connectors.base_connector import DiscoveredColumn, DiscoveredTable
+    from src.storage import ParquetReader
+
+    src_db = tmp_path / "b18.db"
+    sqlite3.connect(str(src_db)).close()
+    conn = create_connector(
+        ConnectionConfig(
+            connection_id="b18", tenant_id="t_b18", name="B18", dialect="sqlite", database_name=str(src_db)
+        )
+    )
+    cdc = SQLiteSimulatedCDCConnector(conn)  # type: ignore[arg-type]
+    try:
+        paths = PlatformSettings(storage_root=tmp_path / "storage").tenant_paths("t_b18")
+        cp = ControlPlaneDB.for_tenant(paths)
+        vault = LocalEncryptedSecretsManager(tmp_path / "storage", master_key="b18-key")
+        proc = CDCEventProcessor(
+            cdc_connector=cdc, tenant_paths=paths, control_plane=cp,
+            secrets_manager=vault, encrypt_raw_cdc=True,
+        )
+        tbl = DiscoveredTable(
+            database_name="b18", schema_name="main", table_name="users",
+            columns=[
+                DiscoveredColumn(name="email", ordinal_position=0, data_type="TEXT", is_primary_key=True),
+                DiscoveredColumn(name="city", ordinal_position=1, data_type="TEXT"),
+            ],
+            primary_keys=["email"],
+        )
+        ev = CDCEvent(
+            event_id=make_event_id(
+                tenant_id="t_b18", connection_id="b18", table_id="b18::main.users",
+                source_position="1", operation="INSERT", primary_key={"email": "secret.pk@example.com"},
+            ),
+            tenant_id="t_b18", database_id="b18", connection_id="b18",
+            table_name="users", table_id="b18::main.users",
+            primary_key={"email": "secret.pk@example.com"},
+            operation="INSERT",
+            after_image={"email": "secret.pk@example.com", "city": "BLR"},
+            source_position="1", event_timestamp="2026-01-01T00:00:00Z",
+        )
+        res = proc.poll_and_land(tbl, "b18", override_events=[ev], override_end_position="1")
+        assert res.raw_parquet_path is not None
+        raw_df = ParquetReader().read_file_polars(Path(res.raw_parquet_path))
+        pk_val = raw_df["primary_key_json"][0]
+        assert "secret.pk@example.com" not in pk_val
+        assert vault.decrypt_text(pk_val, "t_b18") == '{"email": "secret.pk@example.com"}'
+    finally:
+        conn.close()

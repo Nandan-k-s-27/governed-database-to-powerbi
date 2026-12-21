@@ -322,6 +322,7 @@ class CDCEventProcessor:
         pk_str = json.dumps(ev.primary_key, default=str, sort_keys=True)
 
         if self.encrypt_raw_cdc and self.secrets is not None:
+            pk_str = self.secrets.encrypt_text(pk_str, self.paths.tenant_id)
             before_str = self.secrets.encrypt_text(before_str, self.paths.tenant_id) if before_str is not None else None
             after_str = self.secrets.encrypt_text(after_str, self.paths.tenant_id) if after_str is not None else None
 
