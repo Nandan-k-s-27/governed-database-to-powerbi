@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -148,16 +149,29 @@ def compact(tenant_id: str = typer.Option("demo_retail"), force: bool = typer.Op
 
 
 @app.command("recover")
-def recover(tenant_id: str = typer.Option("demo_retail")) -> None:
-    """Recover any orphaned RUNNING batches after an unclean shutdown."""
+def recover(
+    tenant_id: str = typer.Option("demo_retail"),
+    stale_after_seconds: float = typer.Option(900.0, min=0.0, help="Only recover RUNNING batches older than this."),
+) -> None:
+    """Recover stale orphaned RUNNING batches after an unclean shutdown."""
     pipe = TenantPipeline(tenant_id)
-    n = pipe.recovery.recover_interrupted_batches()
+    n = pipe.recovery.recover_interrupted_batches(stale_after_seconds=stale_after_seconds)
     typer.echo(json.dumps({"recovered_batches": n}, indent=2))
+
+
+def _is_localhost_host(host: str) -> bool:
+    return host.strip().lower().strip("[]") in {"127.0.0.1", "localhost", "::1"}
 
 
 @app.command("serve")
 def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     """Launch the FastAPI monitoring dashboard server."""
+    if not _is_localhost_host(host) and not os.getenv("DB2PBIP_API_TOKEN", "").strip():
+        typer.echo(
+            "Refusing to bind non-localhost host without DB2PBIP_API_TOKEN set.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     uvicorn.run("src.api.app:app", host=host, port=port, reload=False)
 
 

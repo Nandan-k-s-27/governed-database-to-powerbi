@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hmac
+import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from src.config import PlatformSettings, validate_tenant_id
 from src.pipeline import TenantPipeline
@@ -14,13 +16,50 @@ from src.pipeline import TenantPipeline
 _STATIC_DIR = Path(__file__).parent / "static"
 
 
-def create_app(settings: PlatformSettings | None = None) -> FastAPI:
+def _extract_api_token(request: Request) -> str | None:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        tok = auth[7:].strip()
+        if tok:
+            return tok
+    api_key = request.headers.get("x-api-key", "").strip()
+    return api_key or None
+
+
+def create_app(
+    settings: PlatformSettings | None = None,
+    *,
+    api_token: str | None = None,
+    require_auth: bool = False,
+) -> FastAPI:
     cfg = settings or PlatformSettings()
+    configured_token = (
+        api_token.strip() if api_token is not None else os.getenv("DB2PBIP_API_TOKEN", "").strip()
+    ) or None
     app = FastAPI(
         title="AI-Powered Automated BI Platform",
         version="0.1.0",
         description="Real-time backend monitoring, governance, lineage, warehouse, and forecast API.",
     )
+
+    @app.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        is_mutating = request.method not in {"GET", "HEAD", "OPTIONS"}
+        is_api = request.url.path.startswith("/api/")
+        must_auth = is_mutating or (is_api and (require_auth or configured_token is not None))
+        if must_auth:
+            if configured_token is None:
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": "API authentication token (DB2PBIP_API_TOKEN) is not configured."},
+                )
+            provided = _extract_api_token(request)
+            if provided is None or not hmac.compare_digest(provided, configured_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Invalid or missing API token."},
+                )
+        return await call_next(request)
 
     def _pipe(tenant_id: str) -> TenantPipeline:
         try:
@@ -91,8 +130,13 @@ def create_app(settings: PlatformSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/{tenant_id}/recover")
-    def recover(tenant_id: str) -> dict[str, Any]:
-        count = _pipe(tenant_id).recovery.recover_interrupted_batches()
+    def recover(
+        tenant_id: str,
+        stale_after_seconds: float = Query(default=900.0, gt=0),
+    ) -> dict[str, Any]:
+        count = _pipe(tenant_id).recovery.recover_interrupted_batches(
+            stale_after_seconds=stale_after_seconds
+        )
         return {"recovered_batches": count}
 
     return app

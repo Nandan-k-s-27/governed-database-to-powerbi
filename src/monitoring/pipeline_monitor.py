@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.audit.audit_logger import AuditLogger
@@ -56,26 +57,76 @@ class RecoveryManager:
         self.tenant_id = tenant_id
         self.audit = audit_logger
 
-    def recover_interrupted_batches(self) -> int:
-        """Transition any orphaned RUNNING batches after crash into RECOVERABLE_FAILED."""
-        now = utc_now_iso()
+    def recover_interrupted_batches(
+        self,
+        *,
+        stale_after_seconds: float | None = None,
+    ) -> int:
+        """Transition orphaned RUNNING batches after crash into FAILED.
+
+        When ``stale_after_seconds`` is set, only RUNNING batches started at or before
+        ``now - stale_after_seconds`` are recovered so active runs are not interrupted.
+        """
+        if stale_after_seconds is not None and stale_after_seconds < 0:
+            raise ValueError("stale_after_seconds must be >= 0.")
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
         with self.cp.transaction() as conn:
-            cur = conn.execute(
-                """
-                UPDATE batches
-                SET processing_status = 'FAILED',
-                    completion_timestamp = ?,
-                    error_info = 'Recovered after unclean shutdown; checkpoint NOT advanced.'
-                WHERE tenant_id = ? AND processing_status = 'RUNNING'
-                """,
-                (now, self.tenant_id),
-            )
-            count = int(cur.rowcount)
+            if stale_after_seconds is None:
+                cur = conn.execute(
+                    """
+                    UPDATE batches
+                    SET processing_status = 'FAILED',
+                        completion_timestamp = ?,
+                        error_info = 'Recovered after unclean shutdown; checkpoint NOT advanced.'
+                    WHERE tenant_id = ? AND processing_status = 'RUNNING'
+                    """,
+                    (now, self.tenant_id),
+                )
+                count = int(cur.rowcount)
+            else:
+                cutoff = now_dt - timedelta(seconds=stale_after_seconds)
+                rows = conn.execute(
+                    """
+                    SELECT batch_id, start_timestamp FROM batches
+                    WHERE tenant_id = ? AND processing_status = 'RUNNING'
+                    """,
+                    (self.tenant_id,),
+                ).fetchall()
+                stale_ids: list[str] = []
+                for r in rows:
+                    raw_ts = str(r["start_timestamp"] or "").strip()
+                    if not raw_ts:
+                        continue
+                    parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    if parsed <= cutoff:
+                        stale_ids.append(str(r["batch_id"]))
+                count = 0
+                for i in range(0, len(stale_ids), 500):
+                    chunk = stale_ids[i : i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cur = conn.execute(
+                        f"""
+                        UPDATE batches
+                        SET processing_status = 'FAILED',
+                            completion_timestamp = ?,
+                            error_info = 'Recovered stale batch after unclean shutdown; checkpoint NOT advanced.'
+                        WHERE tenant_id = ? AND processing_status = 'RUNNING'
+                          AND batch_id IN ({placeholders})
+                        """,
+                        [now, self.tenant_id, *chunk],
+                    )
+                    count += int(cur.rowcount)
         if self.audit and count:
+            details: dict[str, Any] = {"recovered_count": count}
+            if stale_after_seconds is not None:
+                details["stale_after_seconds"] = stale_after_seconds
             self.audit.log(
                 actor="recovery_manager", role="ADMIN", layer="recovery",
                 action="recover_interrupted_batches", resource="batches",
-                status="RECOVERED", details={"recovered_count": count},
+                status="RECOVERED", details=details,
             )
         return count
 

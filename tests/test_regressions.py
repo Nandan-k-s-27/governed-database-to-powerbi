@@ -2436,3 +2436,60 @@ def test_bug29_cdc_sync_reports_backlog_when_batch_limit_hit(tmp_path: Path) -> 
         assert any(a["action"] == "cdc_sync_backlog" and a["status"] == "PARTIAL" for a in pipe.audit.recent(limit=20))
     finally:
         conn.close()
+
+
+# --- Bug 30: API lacks auth and POST /recover fails still-running batches ---
+
+
+def test_bug30_api_requires_token_and_recover_only_fails_stale_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from typer.testing import CliRunner
+    from src.api import create_app
+    from src.cli import app as cli_app
+
+    settings = PlatformSettings(storage_root=tmp_path / "storage")
+    pipe = TenantPipeline("t_b30", settings=settings)
+    fresh = pipe.batches.start_batch(connection_id="c", table_id="t", dataset_id="d", mode="CDC")
+    stale = pipe.batches.start_batch(connection_id="c", table_id="t", dataset_id="d", mode="CDC")
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    with pipe.cp.transaction() as c:
+        c.execute("UPDATE batches SET start_timestamp = ? WHERE batch_id = ?", (old_ts, stale.batch_id))
+
+    # 1. Without DB2PBIP_API_TOKEN: localhost GET still works, POST /recover fails closed (503)
+    monkeypatch.delenv("DB2PBIP_API_TOKEN", raising=False)
+    client_no_tok = TestClient(create_app(settings=settings))
+    assert client_no_tok.get("/api/tenants").status_code == 200
+    assert client_no_tok.post("/api/t_b30/recover").status_code in (401, 403, 503)
+    # Neither batch should have been touched!
+    assert pipe.batches.get_batch(fresh.batch_id).processing_status == "RUNNING"
+    assert pipe.batches.get_batch(stale.batch_id).processing_status == "RUNNING"
+
+    # 2. With token configured: GET and POST reject missing/wrong token; valid token recovers ONLY stale batch
+    client_auth = TestClient(create_app(settings=settings, api_token="s3cr3t-tok"))
+    assert client_auth.get("/api/tenants").status_code == 401
+    assert client_auth.get("/api/tenants", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client_auth.get("/api/tenants", headers={"X-API-Key": "s3cr3t-tok"}).status_code == 200
+    assert client_auth.post("/api/t_b30/recover").status_code == 401
+    assert client_auth.post("/api/does_not_exist/recover").status_code == 401  # no tenant leak before auth
+
+    r_ok = client_auth.post(
+        "/api/t_b30/recover", headers={"Authorization": "Bearer s3cr3t-tok"}
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["recovered_batches"] == 1
+    assert pipe.batches.get_batch(stale.batch_id).processing_status == "FAILED"
+    assert pipe.batches.get_batch(fresh.batch_id).processing_status == "RUNNING"
+
+    # 3. Direct stale_after_seconds=0 or None still recovers remaining RUNNING batch (backwards compat)
+    assert pipe.recovery.recover_interrupted_batches(stale_after_seconds=3600) == 0
+    assert pipe.recovery.recover_interrupted_batches() == 1
+    assert pipe.batches.get_batch(fresh.batch_id).processing_status == "FAILED"
+
+    # 4. CLI serve refuses non-localhost bind without DB2PBIP_API_TOKEN
+    runner = CliRunner()
+    res_cli = runner.invoke(cli_app, ["serve", "--host", "0.0.0.0", "--port", "9999"])
+    assert res_cli.exit_code != 0
+    assert "DB2PBIP_API_TOKEN" in res_cli.output
