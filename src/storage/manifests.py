@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -45,9 +47,15 @@ class ManifestStore:
 
     def write(self, manifest: BatchManifest) -> Path:
         target = self.manifests_dir / f"{manifest.manifest_id}.json"
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
-        os.replace(tmp, target)
+        tmp = target.with_suffix(
+            f".json.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+        )
+        try:
+            tmp.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
         return target
 
     def read(self, manifest_id: str) -> BatchManifest:
@@ -57,9 +65,15 @@ class ManifestStore:
     def write_pointer(self, pointer_path: Path, payload: dict[str, Any]) -> Path:
         pointer_path = Path(pointer_path)
         pointer_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = pointer_path.with_suffix(pointer_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, pointer_path)
+        tmp = pointer_path.with_suffix(
+            f"{pointer_path.suffix}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+        )
+        try:
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, pointer_path)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
         return pointer_path
 
     def read_pointer(self, pointer_path: Path) -> dict[str, Any] | None:

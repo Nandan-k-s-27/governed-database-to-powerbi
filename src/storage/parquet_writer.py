@@ -7,6 +7,8 @@ import hashlib
 import json
 import math
 import os
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -196,7 +198,9 @@ class ParquetWriter:
     ) -> ParquetWriteResult:
         target_path = Path(target_path)
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target_path.with_suffix(target_path.suffix + f".tmp.{os.getpid()}")
+        tmp_path = target_path.with_suffix(
+            target_path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+        )
 
         meta = dict(table.schema.metadata or {})
         custom_meta = {

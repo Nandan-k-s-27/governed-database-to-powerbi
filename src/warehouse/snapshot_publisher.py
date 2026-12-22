@@ -14,6 +14,7 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 from src.config.control_plane import ControlPlaneDB, utc_now_iso
+from src.config.locking import file_lock, restore_orphaned_backup
 from src.config.settings import TenantPaths
 from src.storage.manifests import ManifestStore
 from src.storage.parquet_reader import ParquetReader
@@ -119,6 +120,7 @@ class WarehouseSnapshotPublisher:
         stable_paths: dict[str, str] = {}
         for tbl_name, ver_dir_str in snap.tables.items():
             cur_dir = self.current_table_dir(tbl_name)
+            restore_orphaned_backup(cur_dir, ".current.backup.*")
             if not cur_dir.exists():
                 self._atomic_swap_current_dir(tbl_name, Path(ver_dir_str))
             stable_paths[tbl_name] = str(cur_dir)
@@ -143,6 +145,24 @@ class WarehouseSnapshotPublisher:
         force_full_rebuild: bool = False,
     ) -> PublishedWarehouseSnapshot:
         """Write only updated tables to new v<N> dirs; reuse unchanged table pointers!"""
+        with file_lock(self.paths.lock_file):
+            return self._publish_version_locked(
+                updated_tables,
+                scd2_changes=scd2_changes,
+                ri_valid=ri_valid,
+                notes=notes,
+                force_full_rebuild=force_full_rebuild,
+            )
+
+    def _publish_version_locked(
+        self,
+        updated_tables: dict[str, pl.DataFrame],
+        *,
+        scd2_changes: int = 0,
+        ri_valid: bool = True,
+        notes: str = "",
+        force_full_rebuild: bool = False,
+    ) -> PublishedWarehouseSnapshot:
         prev = None if force_full_rebuild else self.current_pointer()
         version = self.next_version()
 

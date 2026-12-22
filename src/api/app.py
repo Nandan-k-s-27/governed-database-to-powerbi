@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from src.config import PlatformSettings, validate_tenant_id
+from src.config import FileLockBusyError, PlatformSettings, file_lock, validate_tenant_id
 from src.pipeline import TenantPipeline
 
 _STATIC_DIR = Path(__file__).parent / "static"
@@ -134,9 +134,17 @@ def create_app(
         tenant_id: str,
         stale_after_seconds: float = Query(default=900.0, gt=0),
     ) -> dict[str, Any]:
-        count = _pipe(tenant_id).recovery.recover_interrupted_batches(
-            stale_after_seconds=stale_after_seconds
-        )
+        pipe = _pipe(tenant_id)
+        try:
+            with file_lock(pipe.paths.lock_file, blocking=False):
+                count = pipe.recovery.recover_interrupted_batches(
+                    stale_after_seconds=stale_after_seconds
+                )
+        except FileLockBusyError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Tenant '{pipe.tenant_id}' pipeline is currently active; refusing recovery.",
+            ) from exc
         return {"recovered_batches": count}
 
     return app

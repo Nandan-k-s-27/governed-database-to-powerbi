@@ -2493,3 +2493,136 @@ def test_bug30_api_requires_token_and_recover_only_fails_stale_batches(
     res_cli = runner.invoke(cli_app, ["serve", "--host", "0.0.0.0", "--port", "9999"])
     assert res_cli.exit_code != 0
     assert "DB2PBIP_API_TOKEN" in res_cli.output
+
+
+# --- Bug 31: Warehouse version race, per-process vault lock, crash during compaction ---
+
+
+def test_bug31_cross_process_locks_crash_safe_compaction_and_recover_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from src.api import create_app
+    from src.config import FileLockBusyError, LocalEncryptedSecretsManager, file_lock
+    from src.config.control_plane import ControlPlaneDB
+    from src.config.settings import ParquetSettings
+    from src.storage import ParquetCompactor, ParquetReader, ParquetWriter
+    from src.warehouse import WarehouseSnapshotPublisher
+
+    settings = PlatformSettings(storage_root=tmp_path / "storage")
+    paths = settings.tenant_paths("t_b31")
+    cp = ControlPlaneDB.for_tenant(paths)
+
+    # 1. Cross-process secrets vault lock: 2 concurrent processes fetching tokenization_key MUST agree!
+    vault_root = tmp_path / "vault_root"
+    vault_root.mkdir()
+    script = (
+        "import sys; from pathlib import Path; "
+        "from src.config import LocalEncryptedSecretsManager; "
+        "v = LocalEncryptedSecretsManager(Path(sys.argv[1]), master_key='m31'); "
+        "print(v.get_tokenization_key('t_b31').hex())"
+    )
+    procs = [
+        subprocess.Popen([sys.executable, "-c", script, str(vault_root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(2)
+    ]
+    outs = []
+    for p in procs:
+        out, err = p.communicate(timeout=30)
+        assert p.returncode == 0, err
+        outs.append(out.strip())
+    assert outs[0] == outs[1]
+    assert len(outs[0]) == 64
+
+    # 2. Concurrent publish_version calls produce strictly distinct versions (no PK collision / clobber)
+    pub = WarehouseSnapshotPublisher(paths, cp)
+    df1 = pl.DataFrame({"id": [1], "val": [10.0]})
+    df2 = pl.DataFrame({"id": [2], "val": [20.0]})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(pub.publish_version, {"FactA": df1})
+        f2 = pool.submit(pub.publish_version, {"FactB": df2})
+        s1 = f1.result()
+        s2 = f2.result()
+    assert sorted([s1.version, s2.version]) == [1, 2]
+    assert pub.current_pointer().version == 2
+
+    # 3. Crash-safe compaction: simulate failure during swap -> ZERO duplicate rows, backup restored!
+    p_settings = ParquetSettings(small_file_threshold_mb=1.0, compaction_min_files=2)
+    writer = ParquetWriter(p_settings, control_plane=cp, tenant_id="t_b31")
+    reader = ParquetReader()
+    cmp_dir = paths.processed_table_dir("events")
+    for i in range(3):
+        writer.write_rows([{"id": i, "v": i}], cmp_dir / f"part-{i}.parquet", layer="processed", table_name="events")
+    compactor = ParquetCompactor(p_settings, control_plane=cp, tenant_id="t_b31")
+
+    orig_replace = os.replace
+    replace_calls = {"n": 0}
+
+    def _boom_on_second_replace(src, dst):
+        replace_calls["n"] += 1
+        if replace_calls["n"] == 2:
+            raise OSError("simulated crash mid-swap")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _boom_on_second_replace)
+    with pytest.raises(OSError, match="simulated crash mid-swap"):
+        compactor.compact_directory(cmp_dir, layer="processed", table_name="events")
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    # Exact row count preserved (3, NOT 6!) and no leftover .staging dir inside cmp_dir
+    assert reader.read_directory_polars(cmp_dir).height == 3
+    res_ok = compactor.compact_directory(cmp_dir, layer="processed", table_name="events")
+    assert res_ok.compacted is True
+    assert res_ok.files_after == 1
+    assert reader.read_directory_polars(cmp_dir).height == 3
+    # Active parquet_files record must point to final cmp_dir path, NOT .staging!
+    with cp.read() as conn:
+        active = conn.execute(
+            "SELECT file_path FROM parquet_files WHERE table_name = 'events' AND status = 'ACTIVE'"
+        ).fetchall()
+    assert len(active) == 1
+    assert ".staging." not in active[0]["file_path"]
+    assert Path(active[0]["file_path"]).exists()
+
+    # 4. POST /api/{tenant_id}/recover returns 409 Conflict when tenant lock is held by an active run
+    pipe = TenantPipeline("t_b31", settings=settings)
+    stale = pipe.batches.start_batch(connection_id="c", table_id="t", dataset_id="d", mode="CDC")
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    with pipe.cp.transaction() as c:
+        c.execute("UPDATE batches SET start_timestamp = ? WHERE batch_id = ?", (old_ts, stale.batch_id))
+
+    client = TestClient(create_app(settings=settings, api_token="tok31"))
+    # Acquire lock from a separate process so our in-process TestClient sees it genuinely held!
+    holder_script = (
+        "import sys, time; from pathlib import Path; "
+        "from src.config import file_lock; "
+        "lp = Path(sys.argv[1]); "
+        "\nwith file_lock(lp):\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.readline()\n"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(paths.lock_file)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "LOCKED"
+        with pytest.raises(FileLockBusyError):
+            with file_lock(paths.lock_file, blocking=False):
+                pass
+        r_409 = client.post("/api/t_b31/recover", headers={"Authorization": "Bearer tok31"})
+        assert r_409.status_code == 409
+        assert pipe.batches.get_batch(stale.batch_id).processing_status == "RUNNING"
+    finally:
+        holder.stdin.write("\n")
+        holder.stdin.flush()
+        holder.communicate(timeout=15)
+
+    r_200 = client.post("/api/t_b31/recover", headers={"Authorization": "Bearer tok31"})
+    assert r_200.status_code == 200
+    assert r_200.json()["recovered_batches"] == 1

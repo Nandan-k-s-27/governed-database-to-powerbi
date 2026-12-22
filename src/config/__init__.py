@@ -1,3 +1,4 @@
+from .locking import FileLockBusyError, file_lock
 from .settings import (
     AISettings,
     BatchSettings,
@@ -19,6 +20,7 @@ __all__ = [
     "AISettings",
     "BatchSettings",
     "DuckDBSettings",
+    "FileLockBusyError",
     "LocalEncryptedSecretsManager",
     "ParquetSettings",
     "PlatformSettings",
@@ -26,6 +28,7 @@ __all__ = [
     "SecretNotFoundError",
     "SecretsManager",
     "TenantPaths",
+    "file_lock",
     "validate_identifier",
     "validate_tenant_id",
 ]

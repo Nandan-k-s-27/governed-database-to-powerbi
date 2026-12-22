@@ -118,6 +118,7 @@ class TenantPaths:
 
         self.metadata = self.root / "metadata"
         self.control_plane_db = self.metadata / "control_plane.db"
+        self.lock_file = self.metadata / ".tenant.lock"
         self.schema_versions = self.metadata / "schema_versions"
         self.governance_policies = self.metadata / "governance_policies.json"
         self.audit_log = self.metadata / "audit.jsonl"

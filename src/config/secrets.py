@@ -9,10 +9,13 @@ import json
 import os
 import secrets
 import threading
+import uuid
 from pathlib import Path
 from typing import Protocol
 
 from cryptography.fernet import Fernet, InvalidToken
+
+from .locking import file_lock
 
 
 class SecretNotFoundError(KeyError):
@@ -49,6 +52,7 @@ class LocalEncryptedSecretsManager:
         self._secrets_dir = Path(storage_root).resolve() / "_secrets"
         self._vault_path = self._secrets_dir / "vault.enc"
         self._key_path = self._secrets_dir / ".master.key"
+        self._lock_path = self._secrets_dir / ".vault.lock"
         self._allow_auto_local_key = allow_auto_local_key
         self._lock = threading.RLock()
         self._fernet = self._init_fernet(master_key)
@@ -70,15 +74,24 @@ class LocalEncryptedSecretsManager:
             )
 
         self._secrets_dir.mkdir(parents=True, exist_ok=True)
-        if self._key_path.exists():
-            key_bytes = self._key_path.read_bytes().strip()
-        else:
-            key_bytes = Fernet.generate_key()
-            self._key_path.write_bytes(key_bytes)
-            try:
-                os.chmod(self._key_path, 0o600)
-            except OSError:
-                pass
+        with file_lock(self._lock_path):
+            if self._key_path.exists():
+                key_bytes = self._key_path.read_bytes().strip()
+            else:
+                key_bytes = Fernet.generate_key()
+                tmp_key = self._key_path.with_suffix(
+                    f".key.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+                )
+                try:
+                    tmp_key.write_bytes(key_bytes)
+                    os.replace(tmp_key, self._key_path)
+                finally:
+                    if tmp_key.exists():
+                        tmp_key.unlink(missing_ok=True)
+                try:
+                    os.chmod(self._key_path, 0o600)
+                except OSError:
+                    pass
         return Fernet(key_bytes)
 
     @staticmethod
@@ -107,7 +120,9 @@ class LocalEncryptedSecretsManager:
     def _save_vault(self, data: dict[str, str]) -> None:
         self._secrets_dir.mkdir(parents=True, exist_ok=True)
         token = self._fernet.encrypt(json.dumps(data, sort_keys=True).encode("utf-8"))
-        tmp = self._vault_path.with_suffix(f".enc.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp = self._vault_path.with_suffix(
+            f".enc.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
         try:
             tmp.write_bytes(token)
             os.replace(tmp, self._vault_path)
@@ -133,7 +148,7 @@ class LocalEncryptedSecretsManager:
         if tenant_id is None and name in os.environ and os.environ[name] != "":
             return os.environ[name]
 
-        with self._lock:
+        with self._lock, file_lock(self._lock_path):
             vault = self._load_vault()
         vkey = self._vault_key(name, tenant_id)
         if vkey in vault:
@@ -144,19 +159,19 @@ class LocalEncryptedSecretsManager:
         )
 
     def set_secret(self, name: str, value: str, tenant_id: str | None = None) -> None:
-        with self._lock:
+        with self._lock, file_lock(self._lock_path):
             vault = self._load_vault()
             vault[self._vault_key(name, tenant_id)] = value
             self._save_vault(vault)
 
     def delete_secret(self, name: str, tenant_id: str | None = None) -> None:
-        with self._lock:
+        with self._lock, file_lock(self._lock_path):
             vault = self._load_vault()
             vault.pop(self._vault_key(name, tenant_id), None)
             self._save_vault(vault)
 
     def _get_or_create_bytes_key(self, key_name: str, tenant_id: str) -> bytes:
-        with self._lock:
+        with self._lock, file_lock(self._lock_path):
             try:
                 encoded = self.get_secret(key_name, tenant_id=tenant_id)
                 return base64.urlsafe_b64decode(encoded.encode("ascii"))

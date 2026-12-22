@@ -8,6 +8,7 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 from src.config.control_plane import ControlPlaneDB
+from src.config.locking import file_lock
 from src.config.settings import TenantPaths
 from src.modeling import (
     DimensionGenerator,
@@ -60,6 +61,26 @@ class IncrementalWarehouseTransformer:
         reset_history: bool = False,
     ) -> IncrementalTransformResult:
         """Apply deltas for changed source tables ONLY; untouched dims/facts stay pinned."""
+        with file_lock(self.paths.lock_file):
+            return self._apply_source_deltas_locked(
+                spec,
+                source_deltas,
+                full_rebuild=full_rebuild,
+                change_ts=change_ts,
+                soft_delete_facts=soft_delete_facts,
+                reset_history=reset_history,
+            )
+
+    def _apply_source_deltas_locked(
+        self,
+        spec: StarSchemaSpec,
+        source_deltas: dict[str, list[dict[str, Any]]],
+        *,
+        full_rebuild: bool = False,
+        change_ts: str | None = None,
+        soft_delete_facts: bool = True,
+        reset_history: bool = False,
+    ) -> IncrementalTransformResult:
         dag = WarehouseDependencyGraph(spec)
         dim_specs: dict[str, DimensionSpec] = {d.name: d for d in spec.dimensions}
         fact_specs: dict[str, FactSpec] = {f.name: f for f in spec.facts}

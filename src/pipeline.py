@@ -13,7 +13,7 @@ from src.audit import AuditLogger, LineageTracker
 from src.batch import BatchManager, DeadLetterQueue
 from src.cdc import BaseCDCConnector, CDCEventProcessor, CheckpointManager
 from src.cdc.base_cdc import pk_change_parts
-from src.config import LocalEncryptedSecretsManager, PlatformSettings
+from src.config import LocalEncryptedSecretsManager, PlatformSettings, file_lock
 from src.config.control_plane import ControlPlaneDB
 from src.connectors import BaseConnector, DiscoveredTable
 from src.governance import AccessContext, GovernanceService, PresidioPIIDetector
@@ -91,6 +91,22 @@ class TenantPipeline:
         self._spec_path = self.paths.metadata / "star_schema_spec.json"
 
     def run_initial_load(
+        self,
+        connector: BaseConnector,
+        cdc_connector: BaseCDCConnector | None = None,
+        *,
+        batch_size: int | None = None,
+        quality_rules_by_table: dict[str, list[QualityRule]] | None = None,
+    ) -> dict[str, Any]:
+        with file_lock(self.paths.lock_file):
+            return self._run_initial_load_locked(
+                connector,
+                cdc_connector=cdc_connector,
+                batch_size=batch_size,
+                quality_rules_by_table=quality_rules_by_table,
+            )
+
+    def _run_initial_load_locked(
         self,
         connector: BaseConnector,
         cdc_connector: BaseCDCConnector | None = None,
@@ -211,6 +227,26 @@ class TenantPipeline:
         }
 
     def run_cdc_sync(
+        self,
+        connector: BaseConnector,
+        cdc_connector: BaseCDCConnector,
+        *,
+        tables: list[DiscoveredTable] | None = None,
+        batch_size: int = 5_000,
+        soft_delete_facts: bool = True,
+        max_batches_per_table: int = 100,
+    ) -> dict[str, Any]:
+        with file_lock(self.paths.lock_file):
+            return self._run_cdc_sync_locked(
+                connector,
+                cdc_connector,
+                tables=tables,
+                batch_size=batch_size,
+                soft_delete_facts=soft_delete_facts,
+                max_batches_per_table=max_batches_per_table,
+            )
+
+    def _run_cdc_sync_locked(
         self,
         connector: BaseConnector,
         cdc_connector: BaseCDCConnector,
@@ -537,6 +573,20 @@ class TenantPipeline:
         }
 
     def design_and_build_warehouse(
+        self,
+        *,
+        full_rebuild: bool = True,
+        reset_history: bool = False,
+        project_name: str = "AutomatedBI",
+    ) -> dict[str, Any]:
+        with file_lock(self.paths.lock_file):
+            return self._design_and_build_warehouse_locked(
+                full_rebuild=full_rebuild,
+                reset_history=reset_history,
+                project_name=project_name,
+            )
+
+    def _design_and_build_warehouse_locked(
         self,
         *,
         full_rebuild: bool = True,
