@@ -179,8 +179,17 @@ class FullLoadEngine:
                 chunk_idx += 1
                 valid_chunk, bad_chunk = coerce_rows_to_arrow_types(rows, type_map)
                 if bad_chunk:
+                    keys = set(table.primary_keys)
+                    redacted = [
+                        {
+                            k: v if k.startswith("_dq_") or v is None or (k in keys and isinstance(v, int))
+                            else "[REDACTED]"
+                            for k, v in bad.items()
+                        }
+                        for bad in bad_chunk
+                    ]
                     self.quarantine.write_quarantined(
-                        table.table_name, f"{batch_id}_c{chunk_idx:05d}", bad_chunk
+                        table.table_name, f"{batch_id}_c{chunk_idx:05d}", redacted
                     )
                     total_quarantined += len(bad_chunk)
                 if not valid_chunk:

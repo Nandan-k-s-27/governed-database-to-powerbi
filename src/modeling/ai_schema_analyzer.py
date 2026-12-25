@@ -447,7 +447,7 @@ class AIDataUnderstandingAgent:
                 model = self.settings.model or "gemini-2.0-flash"
                 resp = client.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                    params={"key": api_key},
+                    headers={"x-goog-api-key": api_key},
                     json={
                         "contents": [{"parts": [{"text": system_prompt + "\n\n" + user_prompt}]}],
                         "generationConfig": {"responseMimeType": "application/json"},

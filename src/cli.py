@@ -15,7 +15,10 @@ from src.config import PlatformSettings
 from src.connectors import ConnectionConfig, create_connector
 from src.pipeline import TenantPipeline
 
-app = typer.Typer(help="Database-to-PBIP: CDC-driven, governed, incremental BI platform.")
+app = typer.Typer(
+    help="Database-to-PBIP: CDC-driven, governed, incremental BI platform.",
+    pretty_exceptions_show_locals=False,  # tracebacks must never print passwords
+)
 
 
 def _seed_demo_retail_db(db_path: Path) -> None:
@@ -107,6 +110,70 @@ def init_demo(
         "pbip_path": build_res["pbip"]["pbip_path"],
         "pbip_valid": build_res["pbip"]["validation"]["valid"],
     }, indent=2))
+
+
+@app.command("build")
+def build(
+    database: str = typer.Option(..., help="Database name (file path for sqlite)."),
+    dialect: str = typer.Option("postgresql", help="postgresql, mysql, sqlserver or sqlite."),
+    host: str = typer.Option("localhost"),
+    port: int = typer.Option(None),
+    user: str = typer.Option(None, help="Use a read-only database user."),
+    tenant_id: str = typer.Option("my_business"),
+    project_name: str = typer.Option("BusinessReport"),
+    ssl_mode: str = typer.Option(None, help="Defaults to 'require' for remote hosts."),
+    hide: list[str] = typer.Option(None, help="table.column to keep out of the report (repeatable)."),
+) -> None:
+    """Connect to your database and build a Power BI report from it."""
+    pipe = TenantPipeline(tenant_id)
+    connection_id = f"{dialect}_source"
+    secret_ref = None
+    if dialect != "sqlite":
+        if not user:
+            raise typer.BadParameter("--user is required for this database type.")
+        # Never accepted as an argument: arguments end up in shell history and process lists.
+        password = os.getenv("DB2PBIP_DB_PASSWORD") or typer.prompt("Database password", hide_input=True)
+        secret_ref = f"db_password_{connection_id}"
+        pipe.secrets.set_secret(secret_ref, password, tenant_id=tenant_id)
+    if ssl_mode is None and dialect != "sqlite" and not _is_localhost_host(host):
+        ssl_mode = "require"
+
+    cfg = ConnectionConfig(
+        connection_id=connection_id,
+        tenant_id=tenant_id,
+        name=project_name,
+        dialect=dialect,
+        host=None if dialect == "sqlite" else host,
+        port=port,
+        database_name=database,
+        username=user,
+        password_secret_ref=secret_ref,
+        ssl_mode=ssl_mode,
+        read_only=True,
+    )
+    if dialect == "sqlite" and not Path(database).is_file():
+        raise typer.BadParameter(f"Database file not found: {database}")
+    conn = create_connector(cfg, secrets_manager=pipe.secrets)
+    try:
+        pipe.run_initial_load(conn, hidden_columns=hide, hide_free_text=True)
+        result = pipe.design_and_build_warehouse(full_rebuild=True, project_name=project_name)
+    finally:
+        conn.close()
+
+    protected = {
+        t["table_name"]: {
+            c["column_name"]: c["policy_action"]
+            for c in pipe.registry.get_columns(t["table_id"])
+            if c["policy_action"] != "ALLOW"
+        }
+        for t in pipe.registry.list_tables()
+    }
+    typer.echo(json.dumps({
+        "open_in_power_bi": result["pbip"]["pbip_path"],
+        "structure_valid": result["pbip"]["validation"]["valid"],
+        "protected_columns": protected,
+    }, indent=2))
+    typer.echo("Check 'protected_columns'. Re-run with --hide table.column for anything private that is missing.")
 
 
 @app.command("status")

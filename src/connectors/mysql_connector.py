@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 from typing import Any
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, URL
@@ -15,8 +16,6 @@ class MySQLConnector(SQLAlchemyBaseConnector):
 
     def _build_url(self) -> URL:
         query: dict[str, str] = {"charset": "utf8mb4"}
-        if self.config.ssl_mode and self.config.ssl_mode != "disable":
-            query["ssl"] = "true"
         return URL.create(
             drivername="mysql+pymysql",
             username=self.config.username,
@@ -28,10 +27,17 @@ class MySQLConnector(SQLAlchemyBaseConnector):
         )
 
     def _build_connect_args(self) -> dict[str, Any]:
-        return {
+        args: dict[str, Any] = {
             "connect_timeout": self.config.connect_timeout_sec,
             "read_timeout": self.config.query_timeout_sec,
         }
+        if self.config.ssl_mode and self.config.ssl_mode != "disable":
+            context = ssl.create_default_context()
+            if self.config.ssl_mode not in ("verify-ca", "verify-full"):
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+            args["ssl"] = context
+        return args
 
     def _configure_read_only_connection(self, dbapi_conn: Any, conn_record: Any) -> None:
         cur = dbapi_conn.cursor()

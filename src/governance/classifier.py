@@ -16,6 +16,15 @@ _COUNT_METRIC_TOKENS = frozenset({"count", "cnt", "total", "qty", "quantity", "s
 _DIRECT_TEXT_TOKENS = frozenset({"name", "notes", "text", "diagnosis", "prescription"})
 _REF_ID_SUFFIXES = frozenset({"id", "key", "code", "ref", "pk", "fk"})
 _FLAG_STR_VALUES = frozenset({"0", "1", "true", "false", "yes", "no", "y", "n", "t", "f"})
+# A bare "name" column is a person only when the table holds people.
+_PERSON_TABLE_TOKENS = frozenset(
+    {"customer", "client", "employee", "user", "contact", "patient", "student", "member", "staff", "person", "people", "lead"}
+)
+_EXACT_NAME_RULES = {
+    "pan": ("RESTRICTED", "CRITICAL", "TOKENIZE", "GOV_ID"),
+    "owner": ("PII", "HIGH", "TOKENIZE", "PERSON"),
+    "proprietor": ("PII", "HIGH", "TOKENIZE", "PERSON"),
+}
 _COUNT_SKIP_ENTITIES = frozenset(
     {"HEALTH_DATA", "PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "ADDRESS", "DATE_OF_BIRTH", "IP_ADDRESS"}
 )
@@ -109,6 +118,10 @@ _NAME_RULES: list[tuple[tuple[str, ...], Classification, SensitivityLevel, Polic
     (("password", "passwd", "pwd", "secret", "api_key", "access_token", "private_key"), "RESTRICTED", "CRITICAL", "DROP", "CREDENTIAL"),
     (("card_number", "credit_card", "cvv", "cvc", "pan_number", "iban", "bank_account", "routing_number"), "PCI", "CRITICAL", "DROP", "PAYMENT_DATA"),
     (("ssn", "social_security", "aadhaar", "aadhar", "passport", "national_id", "tax_id"), "RESTRICTED", "CRITICAL", "TOKENIZE", "GOV_ID"),
+    (("account_number", "account_no", "acct_no", "ifsc"), "PCI", "CRITICAL", "DROP", "PAYMENT_DATA"),
+    (("upi", "vpa"), "PCI", "CRITICAL", "TOKENIZE", "PAYMENT_DATA"),
+    (("gstin", "gst_number", "gst_no", "pan_no"), "RESTRICTED", "CRITICAL", "TOKENIZE", "GOV_ID"),
+    (("father_name", "mother_name", "guardian_name", "nominee_name", "spouse_name", "owner_name", "client_name", "patient_name", "student_name", "member_name", "buyer_name", "user_name", "contact_person"), "PII", "HIGH", "TOKENIZE", "PERSON"),
     (("diagnosis", "medical", "patient", "prescription", "blood_type", "health_"), "PHI", "CRITICAL", "DROP", "HEALTH_DATA"),
     (("email", "e_mail"), "PII", "HIGH", "TOKENIZE", "EMAIL_ADDRESS"),
     (("phone", "mobile", "telephone", "cell_number", "whatsapp"), "PII", "HIGH", "MASK", "PHONE_NUMBER"),
@@ -161,6 +174,7 @@ class DataClassifier:
         sample_values: list[Any],
         *,
         is_key: bool = False,
+        table_name: str = "",
     ) -> ColumnClassification:
         lower_name = column_name.lower()
         name_toks = _name_tokens(column_name)
@@ -181,6 +195,15 @@ class DataClassifier:
                     cls, sens, action = r_cls, r_sens, r_act
                 entities.add(ent)
                 reasons.append(f"name_match:{ent}")
+
+        exact = _EXACT_NAME_RULES.get(lower_name)
+        table_toks = {t.removesuffix("s") for t in _name_tokens(table_name)}
+        if exact is None and lower_name == "name" and table_toks & _PERSON_TABLE_TOKENS:
+            exact = ("PII", "HIGH", "TOKENIZE", "PERSON")
+        if exact and CLASSIFICATION_RANK[exact[0]] > CLASSIFICATION_RANK[cls]:
+            cls, sens, action = exact[0], exact[1], exact[2]
+            entities.add(exact[3])
+            reasons.append(f"name_match:{exact[3]}")
 
         # Content-based Presidio inspection across deduplicated values (prevents head-only blind spot!)
         seen_vals: set[str] = set()
@@ -239,7 +262,8 @@ class DataClassifier:
 
         for col in cols:
             samples = [r.get(col) for r in rows[:5000]]
-            cc = self.classify_column(col, samples, is_key=(col in pks))
+            table_name = table_id.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+            cc = self.classify_column(col, samples, is_key=(col in pks), table_name=table_name)
             old_cls = prev.get(col)
             if old_cls is not None and old_cls != "UNCLASSIFIED":
                 old_rank = CLASSIFICATION_RANK.get(old_cls, 1)

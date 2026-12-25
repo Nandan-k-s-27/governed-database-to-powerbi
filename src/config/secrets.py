@@ -15,6 +15,7 @@ from typing import Protocol
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .dpapi import PREFIX, protect, unprotect
 from .locking import file_lock
 
 
@@ -75,15 +76,17 @@ class LocalEncryptedSecretsManager:
 
         self._secrets_dir.mkdir(parents=True, exist_ok=True)
         with file_lock(self._lock_path):
-            if self._key_path.exists():
-                key_bytes = self._key_path.read_bytes().strip()
+            stored = self._key_path.read_bytes().strip() if self._key_path.exists() else b""
+            if stored and (stored.startswith(PREFIX) or os.name != "nt"):
+                key_bytes = unprotect(stored)
             else:
-                key_bytes = Fernet.generate_key()
+                # New key, or a plaintext key from an older version that must be wrapped.
+                key_bytes = stored or Fernet.generate_key()
                 tmp_key = self._key_path.with_suffix(
                     f".key.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
                 )
                 try:
-                    tmp_key.write_bytes(key_bytes)
+                    tmp_key.write_bytes(protect(key_bytes))
                     os.replace(tmp_key, self._key_path)
                 finally:
                     if tmp_key.exists():

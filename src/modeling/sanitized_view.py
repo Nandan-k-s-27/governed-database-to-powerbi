@@ -15,7 +15,7 @@ from .specs import ColumnProfile, SanitizedDatasetContext, SanitizedTableProfile
 
 
 class SanitizedDataService:
-    """Only approved channel through which the AI modeling agent reads metadata & samples."""
+    """Only channel to the AI modeling agent: schema and counts, never data values."""
 
     def __init__(
         self,
@@ -52,6 +52,9 @@ class SanitizedDataService:
         for meta in all_tables:
             tname = meta["table_name"]
             if table_names is not None and tname not in table_names:
+                continue
+            if PromptGuard.is_suspicious(tname):
+                blocked_total += 1
                 continue
             if meta.get("governance_status", "APPROVED").startswith("SUSPENDED"):
                 # Do not expose suspended tables until policy/schema review completes
@@ -109,9 +112,6 @@ class SanitizedDataService:
                         is_primary_key=bool(mc.get("is_primary_key", False)),
                         is_foreign_key=bool(mc.get("is_foreign_key", False)),
                         fk_target=mc.get("fk_target"),
-                        numeric_min=st.get("min") if mc.get("classification") not in ("PII", "RESTRICTED", "PCI", "PHI") else None,
-                        numeric_max=st.get("max") if mc.get("classification") not in ("PII", "RESTRICTED", "PCI", "PHI") else None,
-                        numeric_mean=st.get("mean") if mc.get("classification") not in ("PII", "RESTRICTED", "PCI", "PHI") else None,
                     )
                 )
 
@@ -122,7 +122,6 @@ class SanitizedDataService:
                     row_count=df.height,
                     primary_keys=list(meta.get("primary_keys") or []),
                     columns=col_profiles,
-                    sample_rows=gov_res.rows,
                 )
             )
 

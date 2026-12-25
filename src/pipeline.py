@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import Any
 
 import polars as pl
+import pyarrow as pa
 
 from src.audit import AuditLogger, LineageTracker
 from src.batch import BatchManager, DeadLetterQueue
@@ -34,6 +37,9 @@ from src.quality import DataQualityEngine, QualityRule, QuarantineStore, Reconci
 from src.storage import ParquetCompactor, ParquetReader, ParquetWriter
 from src.storage.parquet_writer import coerce_rows_to_arrow_types, sql_type_to_arrow
 from src.warehouse import IncrementalTransformResult, IncrementalWarehouseTransformer, WarehouseSnapshotPublisher
+
+
+_FREE_TEXT_COLUMN = re.compile(r"note|remark|comment|feedback|message", re.I)
 
 
 class TenantPipeline:
@@ -97,14 +103,23 @@ class TenantPipeline:
         *,
         batch_size: int | None = None,
         quality_rules_by_table: dict[str, list[QualityRule]] | None = None,
+        hidden_columns: list[str] | None = None,
+        hide_free_text: bool = False,
     ) -> dict[str, Any]:
         with file_lock(self.paths.lock_file):
-            return self._run_initial_load_locked(
-                connector,
-                cdc_connector=cdc_connector,
-                batch_size=batch_size,
-                quality_rules_by_table=quality_rules_by_table,
-            )
+            try:
+                return self._run_initial_load_locked(
+                    connector,
+                    cdc_connector=cdc_connector,
+                    batch_size=batch_size,
+                    quality_rules_by_table=quality_rules_by_table,
+                    hidden_columns=hidden_columns,
+                    hide_free_text=hide_free_text,
+                )
+            finally:
+                # Raw snapshots hold ungoverned source rows; never keep them, even on failure.
+                shutil.rmtree(self.paths.raw_snapshots, ignore_errors=True)
+                self.paths.raw_snapshots.mkdir(parents=True, exist_ok=True)
 
     def _run_initial_load_locked(
         self,
@@ -113,6 +128,8 @@ class TenantPipeline:
         *,
         batch_size: int | None = None,
         quality_rules_by_table: dict[str, list[QualityRule]] | None = None,
+        hidden_columns: list[str] | None = None,
+        hide_free_text: bool = False,
     ) -> dict[str, Any]:
         run_id = f"run_init_{uuid.uuid4().hex[:10]}"
         self.registry.register_connection(connector.config)
@@ -127,6 +144,35 @@ class TenantPipeline:
         for t in tables:
             d = self.registry.register_discovered_table(connector.config.connection_id, t)
             drifts[t.table_name] = d.drift_class
+
+        # Owner-declared private columns. Validated up front: a typo must not silently expose data.
+        hidden = list(hidden_columns or [])
+        if hide_free_text:
+            # Notes and comments can contain anything about anyone; no detector can vouch for them.
+            hidden += [
+                f"{t.table_name}.{c.name}"
+                for t in tables
+                for c in t.columns
+                if _FREE_TEXT_COLUMN.search(c.name) and sql_type_to_arrow(c.data_type) == pa.string()
+            ]
+        newly_hidden = False
+        for spec in hidden:
+            tname, _, col = spec.partition(".")
+            tbl = by_name.get(tname)
+            if tbl is None or col not in {c.name for c in tbl.columns}:
+                raise ValueError(f"Unknown column to hide: '{spec}' (expected table.column).")
+            table_id = f"{connector.config.connection_id}::{tbl.table_id}"
+            newly_hidden |= any(
+                c["column_name"] == col and c["policy_action"] != "DROP"
+                for c in self.registry.get_columns(table_id)
+            )
+            self.registry.update_column_governance(table_id, col, "RESTRICTED", "CRITICAL", [], "DROP")
+        if newly_hidden:
+            # Earlier snapshots and history may still hold the column; derived data is rebuilt from source.
+            for derived in (self.paths.processed, self.paths.analytics):
+                shutil.rmtree(derived, ignore_errors=True)
+            self.paths.analytics_db.unlink(missing_ok=True)
+            self.paths.ensure_dirs()
 
         full_loader = FullLoadEngine(
             connector=connector, tenant_paths=self.paths, control_plane=self.cp,
